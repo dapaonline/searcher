@@ -21,6 +21,7 @@ pub mod platform;
 pub mod query;
 mod scanner;
 pub mod service;
+pub mod syntax;
 pub mod text;
 
 pub use error::{ParseError, QueryError};
@@ -33,3 +34,4 @@ pub use service::{
     CancelToken, Progress, SearchEvent, SearchHandle, SearchHit, SearchOptions, SearchOutcome, SearchStats,
     SearchWarning, WarningKind, search, search_all,
 };
+pub use syntax::parse_terms;

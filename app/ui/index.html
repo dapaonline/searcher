@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Searcher</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="toolbar">
+      <div class="search">
+        <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M13 13l4.5 4.5"/></svg>
+        <input id="query" type="text" spellcheck="false" autocomplete="off" autofocus
+               placeholder="输入名称关键字，空格分隔多个；-排除；*.pdf 通配符">
+        <button id="case-btn" class="toggle" type="button" title="区分大小写（关闭时为智能大小写）" aria-pressed="false">Aa</button>
+        <button id="regex-btn" class="toggle" type="button" title="正则表达式" aria-pressed="false">.*</button>
+      </div>
+    </header>
+
+    <div class="filters">
+      <div class="scope">
+        <span class="label">范围</span>
+        <div id="scope-chips" class="chips"></div>
+        <button id="add-folder" class="link" type="button">＋ 添加文件夹</button>
+        <span class="sep">·</span>
+        <button id="preset-home" class="link" type="button">主目录</button>
+        <button id="preset-all" class="link" type="button">所有本地磁盘</button>
+      </div>
+      <div class="options">
+        <div id="kind" class="segmented" role="radiogroup" aria-label="类型">
+          <button type="button" data-kind="any" role="radio">全部</button>
+          <button type="button" data-kind="file" role="radio">文件</button>
+          <button type="button" data-kind="dir" role="radio">文件夹</button>
+        </div>
+        <label class="check"><input id="hidden" type="checkbox"> 包含隐藏项</label>
+      </div>
+    </div>
+
+    <div id="banner" class="banner" hidden>
+      <span>Searcher 没有“完全磁盘访问权限”，“桌面”“文稿”“下载”等位置可能搜不到。</span>
+      <button id="banner-open" type="button">打开系统设置</button>
+      <button id="banner-close" class="icon-btn" type="button" title="不再提示" aria-label="关闭">×</button>
+    </div>
+
+    <div class="table">
+      <div id="header" class="row header" role="row">
+        <div class="c name" data-sort="name" role="columnheader">名称<i></i></div>
+        <div class="c loc" data-sort="parent" role="columnheader">所在位置<i></i></div>
+        <div class="c size" data-sort="size" role="columnheader">大小<i></i></div>
+        <div class="c time" data-sort="modified" role="columnheader">修改时间<i></i></div>
+      </div>
+      <div id="viewport" class="viewport" tabindex="-1">
+        <div id="spacer" class="spacer"></div>
+        <div id="rows" class="rows"></div>
+        <div id="empty" class="empty"></div>
+      </div>
+    </div>
+
+    <footer class="statusbar">
+      <span id="status" class="status-text"></span>
+      <button id="cancel-btn" class="link" type="button" hidden>取消（Esc）</button>
+      <span class="spacer-flex"></span>
+      <button id="warn-btn" class="link warn" type="button" hidden></button>
+    </footer>
+
+    <section id="warn-panel" class="panel" hidden>
+      <div class="panel-head">
+        <strong>无法访问的路径</strong>
+        <button id="warn-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <p id="warn-hint" class="hint" hidden></p>
+      <ul id="warn-list"></ul>
+    </section>
+
+    <div id="menu" class="menu" role="menu" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </div>
+
+  <script src="mock.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

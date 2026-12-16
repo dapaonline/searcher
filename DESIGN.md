@@ -121,7 +121,7 @@
 - Tauri 2 使用系统 WebView（macOS 的 WKWebView、Windows 的 WebView2），安装包小；自带打包、签名、自动更新工具链；
 - CLI 可编译成单个无依赖的可执行文件。
 
-GUI 前端：TypeScript + Svelte（或 React），结果列表使用虚拟滚动（如 TanStack Virtual），保证十万级结果不卡。
+GUI 前端：~~TypeScript + Svelte~~ → **原生 HTML / CSS / JavaScript，无构建步骤**（M2 实施时调整）。理由：界面规模小（搜索框、筛选、列表、状态栏），原生 JS 足够；不引入 Node.js / npm 工具链，`cargo run` 即可启动，CI 只需 Rust。结果列表为自写的虚拟滚动（DOM 中只保留可见的几十行）：实测 10.7 万条结果时滚动约 1 ms/次，按名称排序约 210 ms。界面变复杂后（M3 设置页等）可再迁移到 Svelte，Rust 侧不受影响。
 
 > 如果对 Rust 不熟，换成 Go + Wails，整体架构和模块划分不变。
 
@@ -491,7 +491,7 @@ searcher/
 │   └── searcher-cli/         # CLI 可执行程序
 ├── app/                      # GUI
 │   ├── src-tauri/            # Tauri 后端：调用 searcher-core
-│   └── ui/                   # 前端：TypeScript + Svelte
+│   └── ui/                   # 前端：原生 HTML/CSS/JS（mock.js 用于浏览器预览）
 ├── tests/fixtures/           # 测试树生成脚本
 ├── benches/                  # 性能基准
 ├── .github/workflows/        # CI 与发布流程
@@ -508,7 +508,7 @@ searcher/
 | --- | --- | --- | --- |
 | M0 | 项目骨架、workspace、CI（两平台构建 + 测试） | 0.5 周 | 能在两平台编译的空项目 |
 | M1 | 核心引擎 + CLI：F1–F7，跨平台差异处理，单元 / 集成测试 | 1–2 周 | 可用的 CLI 版本 |
-| M2 | GUI 基础版：搜索框、流式结果列表、取消、打开 / 定位、权限提示 | 2 周 | 可用的 GUI 版本 |
+| M2 | GUI 基础版：搜索框、流式结果列表、取消、打开 / 定位、权限提示 | 2 周 | 可用的 GUI 版本（已完成基础版，待两平台实机验证） |
 | M3 | 增强筛选：F9–F15，查询语法、设置页 | 1–2 周 | 功能完整的 v1.0 |
 | M4 | 索引即时搜索：F16，快照持久化、文件监听 | 2–3 周 | v1.1 |
 | M5 | 打包发布：签名、公证、安装包、自动更新 | 1 周 | 正式安装包 |

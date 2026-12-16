@@ -2,17 +2,43 @@
 
 跨平台（Windows / macOS）的文件、文件夹查找工具。设计说明见 [DESIGN.md](DESIGN.md)。
 
-当前进度：M1，核心引擎和命令行版本已完成，图形界面（M2）尚未开始。
+当前进度：M2，核心引擎、命令行版本和图形界面基础版已完成。
 
 ## 构建
 
-需要 Rust 1.88 及以上版本。
+需要 Rust 1.94 及以上版本。图形界面基于 Tauri 2：macOS 需要 Xcode 命令行工具，Windows 需要 WebView2（Windows 11 自带）。不需要 Node.js。
 
 ```bash
-cargo build --release
+cargo build --release -p searcher-cli   # 命令行：target/release/searcher
+cargo run -p searcher-app               # 启动图形界面（调试版）
 ```
 
-生成的可执行文件位于 `target/release/searcher`（Windows 上为 `searcher.exe`）。
+## 图形界面
+
+- 输入即搜：空格分隔多个关键字，`-词` 排除，`*.pdf` 通配符，`"年度 报告"` 作为整体；`Aa` 区分大小写，`.*` 正则。
+- 范围：默认主目录，可添加多个文件夹，或选“所有本地磁盘”。
+- 结果：边搜边显示，点击表头排序，匹配部分高亮；最多保留 10 万条。
+- 快捷键（Windows 上 ⌘ 换成 Ctrl）：
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 打开 | `Enter` / 双击 |
+| 在 Finder / 资源管理器中显示 | `⌘Enter` |
+| 复制路径 | `⇧⌘C` |
+| 上下移动选择 | `↑` `↓` `PageUp` `PageDown` |
+| 聚焦搜索框 | `⌘F` |
+| 取消搜索 | `Esc` |
+
+- 右键菜单：打开、显示所在位置、复制路径 / 名称 / 所在文件夹。
+- macOS 上没有“完全磁盘访问权限”时，顶部会提示并提供“打开系统设置”按钮。
+
+只改界面时，可以不启动应用，直接在浏览器里预览（使用 `app/ui/mock.js` 的模拟数据）：
+
+```bash
+python3 -m http.server 8799 --bind 127.0.0.1 --directory app/ui
+```
+
+然后打开 `http://127.0.0.1:8799/`。可加参数 `?n=200000`（条目数）、`?platform=windows`、`?fda=1`。
 
 ## 用法
 
@@ -66,4 +92,8 @@ cargo fmt --all
 ```
 crates/searcher-core   核心引擎：查询模型、匹配、排除、并行遍历、搜索服务、平台抽象层
 crates/searcher-cli    命令行程序 `searcher`
+app/src-tauri          图形界面后端（Tauri 命令：搜索、取消、打开、定位、复制）
+app/ui                 图形界面前端（原生 HTML/CSS/JS，无构建步骤）
 ```
+
+应用图标由 `app/src-tauri/icons/generate.py` 生成（只用 Python 标准库）。

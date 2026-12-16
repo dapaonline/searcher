@@ -1,0 +1,856 @@
+// Searcher 界面逻辑。运行在 Tauri 中时调用 Rust 命令；直接用浏览器打开时使用 mock.js 的模拟后端。
+'use strict';
+
+(() => {
+  const ROW_H = 28;
+  const OVERSCAN = 8;
+  const DEBOUNCE_MS = 150;
+  const SORT_THROTTLE_MS = 300;
+  const MAX_WARNINGS_KEPT = 500;
+
+  const tauri = window.__TAURI__;
+  const backend = tauri ? { invoke: tauri.core.invoke, Channel: tauri.core.Channel } : window.SearcherMock;
+
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    app: document.querySelector('.app'),
+    query: $('query'),
+    caseBtn: $('case-btn'),
+    regexBtn: $('regex-btn'),
+    chips: $('scope-chips'),
+    addFolder: $('add-folder'),
+    presetHome: $('preset-home'),
+    presetAll: $('preset-all'),
+    kind: $('kind'),
+    hidden: $('hidden'),
+    banner: $('banner'),
+    bannerOpen: $('banner-open'),
+    bannerClose: $('banner-close'),
+    header: $('header'),
+    viewport: $('viewport'),
+    spacer: $('spacer'),
+    rows: $('rows'),
+    empty: $('empty'),
+    status: $('status'),
+    cancelBtn: $('cancel-btn'),
+    warnBtn: $('warn-btn'),
+    warnPanel: $('warn-panel'),
+    warnClose: $('warn-close'),
+    warnHint: $('warn-hint'),
+    warnList: $('warn-list'),
+    menu: $('menu'),
+    toast: $('toast'),
+  };
+
+  const state = {
+    info: { platform: 'macos', home: null, localRoots: [], fullDiskAccess: null },
+    // 设置（会记住）
+    roots: [],
+    kind: 'any',
+    caseSensitive: false,
+    regex: false,
+    hidden: false,
+    // 当前搜索
+    searchId: 0,
+    text: '',
+    running: false,
+    results: [],
+    view: [],
+    sortKey: null,
+    sortDir: 1,
+    lastSortAt: 0,
+    lastSortCost: 0,
+    selected: -1,
+    progress: null,
+    done: null,
+    error: null,
+    warnings: [],
+    warnCount: 0,
+    permissionWarn: false,
+    highlight: [],
+  };
+
+  const isMac = () => state.info.platform === 'macos';
+  const modKey = (e) => (isMac() ? e.metaKey : e.ctrlKey);
+
+  // ---------------------------------------------------------------------------
+  // 设置的保存与读取（仅本机，失败时忽略）
+  // ---------------------------------------------------------------------------
+  const STORE_KEY = 'searcher.settings.v1';
+  function loadSettings() {
+    try {
+      const s = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+      if (Array.isArray(s.roots)) state.roots = s.roots.filter((r) => typeof r === 'string');
+      if (['any', 'file', 'dir'].includes(s.kind)) state.kind = s.kind;
+      state.caseSensitive = !!s.caseSensitive;
+      state.regex = !!s.regex;
+      state.hidden = !!s.hidden;
+      return s;
+    } catch {
+      return {};
+    }
+  }
+  function saveSettings(extra = {}) {
+    try {
+      const prev = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+      const { roots, kind, caseSensitive, regex, hidden } = state;
+      localStorage.setItem(STORE_KEY, JSON.stringify({ ...prev, roots, kind, caseSensitive, regex, hidden, ...extra }));
+    } catch {
+      /* 存储不可用时不影响使用 */
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 搜索
+  // ---------------------------------------------------------------------------
+  let debounceTimer = 0;
+  function scheduleSearch(delay = DEBOUNCE_MS) {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(runSearch, delay);
+  }
+
+  function resetResults() {
+    state.results = [];
+    state.view = [];
+    state.selected = -1;
+    state.progress = null;
+    state.done = null;
+    state.error = null;
+    state.warnings = [];
+    state.warnCount = 0;
+    state.permissionWarn = false;
+    el.viewport.scrollTop = 0;
+  }
+
+  async function runSearch() {
+    clearTimeout(debounceTimer);
+    const text = el.query.value;
+    const id = ++state.searchId;
+    state.text = text;
+    resetResults();
+    hideMenu();
+
+    if (!text.trim()) {
+      state.running = false;
+      backend.invoke('cancel_search').catch(() => {});
+      renderAll();
+      return;
+    }
+    if (state.roots.length === 0) {
+      state.running = false;
+      state.error = '请至少选择一个搜索范围';
+      renderAll();
+      return;
+    }
+
+    state.running = true;
+    state.highlight = highlightTerms(text);
+    const channel = new backend.Channel();
+    channel.onmessage = (ev) => onEvent(id, ev);
+    renderAll();
+    try {
+      await backend.invoke('start_search', {
+        request: {
+          text,
+          roots: state.roots,
+          kind: state.kind,
+          caseSensitive: state.caseSensitive,
+          regex: state.regex,
+          includeHidden: state.hidden,
+        },
+        searchId: id,
+        onEvent: channel,
+      });
+    } catch (err) {
+      if (id !== state.searchId) return;
+      state.running = false;
+      state.error = String(err);
+      renderAll();
+    }
+  }
+
+  function cancelSearch() {
+    if (!state.running) return;
+    backend.invoke('cancel_search').catch(() => {});
+  }
+
+  function onEvent(id, ev) {
+    if (id !== state.searchId || ev.searchId !== id) return; // 过期搜索的事件
+    switch (ev.type) {
+      case 'hits':
+        for (const h of ev.hits) state.results.push(h);
+        scheduleRender();
+        break;
+      case 'progress':
+        state.progress = ev;
+        scheduleRender();
+        break;
+      case 'warning':
+        state.warnCount++;
+        if (ev.permission) state.permissionWarn = true;
+        if (state.warnings.length < MAX_WARNINGS_KEPT) state.warnings.push(ev);
+        scheduleRender();
+        break;
+      case 'done':
+        state.running = false;
+        state.done = ev;
+        state.lastSortAt = 0; // 结束时强制按当前排序重排
+        scheduleRender();
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 排序
+  // ---------------------------------------------------------------------------
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const comparators = {
+    name: (a, b) => collator.compare(a.name, b.name),
+    parent: (a, b) => collator.compare(a.parent, b.parent) || collator.compare(a.name, b.name),
+    size: (a, b) => (a.size ?? -1) - (b.size ?? -1),
+    modified: (a, b) => (a.modified ?? 0) - (b.modified ?? 0),
+  };
+
+  function rebuildView(force) {
+    if (!state.sortKey) {
+      state.view = state.results;
+      return;
+    }
+    const now = performance.now();
+    // 重排间隔至少是上次排序耗时的 5 倍，结果很多时避免界面反复卡顿。
+    const interval = Math.max(SORT_THROTTLE_MS, state.lastSortCost * 5);
+    if (!force && state.view.length > 0 && now - state.lastSortAt < interval) {
+      // 搜索进行中：先把新结果追加到末尾，稍后统一重排。
+      if (state.view !== state.results) {
+        for (let i = state.view.length; i < state.results.length; i++) state.view.push(state.results[i]);
+      }
+      return;
+    }
+    const selectedPath = state.view[state.selected]?.path;
+    const cmp = comparators[state.sortKey];
+    const dir = state.sortDir;
+    state.view = state.results.slice().sort((a, b) => dir * cmp(a, b));
+    state.lastSortAt = performance.now();
+    state.lastSortCost = state.lastSortAt - now;
+    if (selectedPath) state.selected = state.view.findIndex((r) => r.path === selectedPath);
+  }
+
+  function setSort(key) {
+    if (state.sortKey === key) {
+      if (state.sortDir === 1) state.sortDir = -1;
+      else {
+        state.sortKey = null;
+        state.sortDir = 1;
+      }
+    } else {
+      state.sortKey = key;
+      state.sortDir = 1;
+    }
+    state.lastSortAt = 0;
+    rebuildView(true);
+    renderAll();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 渲染
+  // ---------------------------------------------------------------------------
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      rebuildView(state.lastSortAt === 0);
+      renderAll();
+    });
+  }
+
+  function renderAll() {
+    if (!state.sortKey) state.view = state.results;
+    renderHeader();
+    renderRows();
+    renderEmpty();
+    renderStatus();
+  }
+
+  function renderHeader() {
+    for (const cell of el.header.querySelectorAll('[data-sort]')) {
+      const active = cell.dataset.sort === state.sortKey;
+      cell.querySelector('i').textContent = active ? (state.sortDir === 1 ? '▲' : '▼') : '';
+      cell.setAttribute('aria-sort', active ? (state.sortDir === 1 ? 'ascending' : 'descending') : 'none');
+    }
+  }
+
+  const ICONS = {
+    dir: '<svg viewBox="0 0 16 16" class="ico-folder" aria-hidden="true"><path d="M1.5 3.5A1 1 0 0 1 2.5 2.5h3.6l1.5 1.6h5.9a1 1 0 0 1 1 1v7.4a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>',
+    file: '<svg viewBox="0 0 16 16" class="ico-file" aria-hidden="true"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/></svg>',
+    symlink: '<svg viewBox="0 0 16 16" class="ico-link" aria-hidden="true"><path d="M6.5 9.5l3-3"/><path d="M7 4.5l1.2-1.2a2.6 2.6 0 0 1 3.6 3.6L10.6 8"/><path d="M9 11.5l-1.2 1.2a2.6 2.6 0 0 1-3.6-3.6L5.4 8"/></svg>',
+  };
+  ICONS.other = ICONS.file;
+
+  const pool = [];
+  function makeRow() {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.setAttribute('role', 'row');
+    row.innerHTML =
+      '<div class="c name"><span class="ico"></span><span class="text"></span></div>' +
+      '<div class="c loc"></div><div class="c size"></div><div class="c time"></div>';
+    row._ico = row.querySelector('.ico');
+    row._name = row.querySelector('.text');
+    row._loc = row.querySelector('.loc');
+    row._size = row.querySelector('.size');
+    row._time = row.querySelector('.time');
+    row._kind = null;
+    el.rows.appendChild(row);
+    return row;
+  }
+
+  function renderRows() {
+    const n = state.view.length;
+    el.spacer.style.height = `${n * ROW_H}px`;
+    const top = el.viewport.scrollTop;
+    const height = el.viewport.clientHeight || 600;
+    const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
+    const last = Math.min(n, Math.ceil((top + height) / ROW_H) + OVERSCAN);
+    const count = Math.max(0, last - first);
+    while (pool.length < count) pool.push(makeRow());
+    for (let k = 0; k < pool.length; k++) {
+      const row = pool[k];
+      if (k >= count) {
+        row.hidden = true;
+        continue;
+      }
+      const i = first + k;
+      const item = state.view[i];
+      row.hidden = false;
+      row.style.transform = `translateY(${i * ROW_H}px)`;
+      row.dataset.index = String(i);
+      row.classList.toggle('selected', i === state.selected);
+      if (row._path !== item.path || row._hl !== state.highlight) {
+        row._path = item.path;
+        row._hl = state.highlight;
+        if (row._kind !== item.kind) {
+          row._ico.innerHTML = ICONS[item.kind] || ICONS.file;
+          row._kind = item.kind;
+        }
+        fillName(row._name, item.name);
+        row.title = item.path;
+        row._loc.textContent = displayDir(item.parent);
+        row._size.textContent = item.kind === 'dir' ? '' : formatSize(item.size);
+        row._time.textContent = formatTime(item.modified);
+      }
+    }
+  }
+
+  function fillName(node, rawName) {
+    const name = rawName.normalize('NFC');
+    const ranges = highlightRanges(name);
+    if (ranges.length === 0) {
+      node.textContent = name;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    let pos = 0;
+    for (const [s, e] of ranges) {
+      if (s > pos) frag.appendChild(document.createTextNode(name.slice(pos, s)));
+      const m = document.createElement('mark');
+      m.textContent = name.slice(s, e);
+      frag.appendChild(m);
+      pos = e;
+    }
+    if (pos < name.length) frag.appendChild(document.createTextNode(name.slice(pos)));
+    node.replaceChildren(frag);
+  }
+
+  function renderEmpty() {
+    const box = el.empty;
+    box.classList.remove('error');
+    if (state.error) {
+      box.hidden = false;
+      box.classList.add('error');
+      box.replaceChildren(h('h2', '无法搜索'), h('pre', state.error));
+      return;
+    }
+    if (state.view.length > 0) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    if (!state.text.trim()) {
+      box.innerHTML =
+        '<h2>输入关键字开始搜索</h2>' +
+        '<table>' +
+        '<tr><td><code>报告 2026</code></td><td>名称同时包含“报告”和“2026”</td></tr>' +
+        '<tr><td><code>"年度 报告"</code></td><td>引号内作为一个整体</td></tr>' +
+        '<tr><td><code>报告 -草稿</code></td><td>排除名称含“草稿”的项</td></tr>' +
+        '<tr><td><code>*.pdf</code></td><td>通配符：* 任意字符，? 单个字符</td></tr>' +
+        '<tr><td><code>.*</code> 按钮</td><td>使用正则表达式</td></tr>' +
+        '</table>';
+    } else if (state.running) {
+      box.replaceChildren(h('h2', '正在搜索…'));
+    } else {
+      box.replaceChildren(h('h2', '没有找到匹配的项目'), h('div', '可以试试换个关键字、扩大搜索范围，或勾选“包含隐藏项”。'));
+    }
+  }
+
+  function renderStatus() {
+    el.status.classList.toggle('error', !!state.error);
+    el.cancelBtn.hidden = !state.running;
+    let text = '';
+    if (state.error) {
+      text = '查询有误';
+    } else if (state.running) {
+      const p = state.progress;
+      text = `正在搜索… 已找到 ${fmtNum(state.results.length)} 项`;
+      if (p) text += ` · 已扫描 ${fmtNum(p.entries)} 项 · ${fmtSecs(p.elapsedMs)}`;
+    } else if (state.done) {
+      const d = state.done;
+      text = `找到 ${fmtNum(d.hits)} 项 · 扫描 ${fmtNum(d.entries)} 项 · 用时 ${fmtSecs(d.elapsedMs)}`;
+      if (d.truncated) text += ` · 结果过多，只显示前 ${fmtNum(d.hits)} 项，请缩小范围`;
+      if (d.cancelled) text += ' · 已取消';
+    } else {
+      text = '就绪';
+    }
+    if (state.selected >= 0 && state.view[state.selected]) {
+      text += `  ｜  ${state.view[state.selected].path}`;
+    }
+    el.status.textContent = text;
+
+    el.warnBtn.hidden = state.warnCount === 0;
+    el.warnBtn.textContent = `跳过 ${fmtNum(state.warnCount)} 个无法访问的路径`;
+    if (!el.warnPanel.hidden) renderWarnings();
+  }
+
+  function renderWarnings() {
+    const showHint = state.permissionWarn && isMac();
+    el.warnHint.hidden = !showHint;
+    if (showHint) {
+      el.warnHint.replaceChildren(
+        '部分目录受 macOS 系统保护或隐私权限限制。要搜索“桌面”“文稿”“下载”等位置，请授予“完全磁盘访问权限”。 ',
+        Object.assign(h('button', '打开系统设置'), { className: 'link', onclick: openPrivacySettings }),
+      );
+    }
+    const items = state.warnings.map((w) => {
+      const li = h('li');
+      li.append(h('div', w.path || '（未知路径）', 'p'), h('div', w.message, 'm'));
+      return li;
+    });
+    if (state.warnCount > state.warnings.length) {
+      items.push(h('li', `……另有 ${fmtNum(state.warnCount - state.warnings.length)} 条未列出`, 'm'));
+    }
+    el.warnList.replaceChildren(...items);
+  }
+
+  function renderScope() {
+    const chips = state.roots.map((root) => {
+      const chip = h('span', null, 'chip');
+      chip.title = root;
+      const remove = h('button', '×');
+      remove.type = 'button';
+      remove.title = '移除';
+      remove.onclick = () => {
+        state.roots = state.roots.filter((r) => r !== root);
+        saveSettings();
+        renderScope();
+        scheduleSearch(0);
+      };
+      chip.append(h('span', rootLabel(root)), remove);
+      return chip;
+    });
+    if (chips.length === 0) chips.push(h('span', '（未选择）', 'label'));
+    el.chips.replaceChildren(...chips);
+  }
+
+  function renderOptions() {
+    el.caseBtn.setAttribute('aria-pressed', String(state.caseSensitive));
+    el.regexBtn.setAttribute('aria-pressed', String(state.regex));
+    el.hidden.checked = state.hidden;
+    for (const b of el.kind.querySelectorAll('button')) {
+      b.setAttribute('aria-checked', String(b.dataset.kind === state.kind));
+    }
+    el.query.placeholder = state.regex
+      ? '输入正则表达式，例如 ^IMG_\\d{4}\\.(jpe?g|heic)$'
+      : '输入名称关键字，空格分隔多个；-排除；*.pdf 通配符';
+  }
+
+  // ---------------------------------------------------------------------------
+  // 高亮
+  // ---------------------------------------------------------------------------
+  /** 从搜索文本中取出可以高亮的普通关键字（不含排除项、通配符和正则）。 */
+  function highlightTerms(text) {
+    if (state.regex) return [];
+    const terms = [];
+    const re = /"([^"]*)"|“([^”]*)”|(\S+)/g;
+    let m;
+    while ((m = re.exec(text))) {
+      const quoted = m[1] ?? m[2];
+      let t = quoted ?? m[3];
+      if (quoted === undefined) {
+        if (t.startsWith('-') && t.length > 1) continue;
+        if (/[*?[]/.test(t)) continue;
+      }
+      t = t.normalize('NFC');
+      if (!t) continue;
+      const sensitive = state.caseSensitive || t !== t.toLowerCase();
+      terms.push({ needle: sensitive ? t : t.toLowerCase(), sensitive });
+    }
+    return terms;
+  }
+
+  function highlightRanges(name) {
+    if (state.highlight.length === 0) return [];
+    const lower = name.toLowerCase();
+    const ranges = [];
+    for (const { needle, sensitive } of state.highlight) {
+      // 小写化可能改变长度（极少数字符），此时放弃高亮。
+      const hay = sensitive ? name : lower.length === name.length ? lower : null;
+      if (!hay) continue;
+      let from = 0;
+      let idx;
+      while ((idx = hay.indexOf(needle, from)) !== -1) {
+        ranges.push([idx, idx + needle.length]);
+        from = idx + Math.max(needle.length, 1);
+      }
+    }
+    if (ranges.length < 2) return ranges;
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (const r of ranges.slice(1)) {
+      const lastR = merged[merged.length - 1];
+      if (r[0] <= lastR[1]) lastR[1] = Math.max(lastR[1], r[1]);
+      else merged.push(r);
+    }
+    return merged;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 选择与操作
+  // ---------------------------------------------------------------------------
+  function select(i, { scroll = true } = {}) {
+    const n = state.view.length;
+    if (n === 0) {
+      state.selected = -1;
+      return;
+    }
+    state.selected = Math.max(0, Math.min(n - 1, i));
+    if (scroll) {
+      const top = state.selected * ROW_H;
+      const vp = el.viewport;
+      if (top < vp.scrollTop) vp.scrollTop = top;
+      else if (top + ROW_H > vp.scrollTop + vp.clientHeight) vp.scrollTop = top + ROW_H - vp.clientHeight;
+    }
+    renderRows();
+    renderStatus();
+  }
+
+  const selectedItem = () => state.view[state.selected];
+
+  async function act(command, item, okMessage) {
+    if (!item) return;
+    try {
+      await backend.invoke(command, command === 'copy_text' ? { text: item } : { path: item.path });
+      if (okMessage) toast(okMessage);
+    } catch (err) {
+      toast(String(err));
+    }
+  }
+
+  const openItem = (item = selectedItem()) => act('open_path', item);
+  const revealItem = (item = selectedItem()) => act('reveal_path', item);
+  const copyText = (text, msg) => act('copy_text', text, msg);
+
+  async function openPrivacySettings() {
+    try {
+      await backend.invoke('open_privacy_settings');
+    } catch (err) {
+      toast(String(err));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 右键菜单
+  // ---------------------------------------------------------------------------
+  function showMenu(x, y, item) {
+    const mod = isMac() ? '⌘' : 'Ctrl+';
+    const shift = isMac() ? '⇧' : 'Shift+';
+    const enter = isMac() ? '↩' : 'Enter';
+    const revealLabel = isMac() ? '在 Finder 中显示' : '在资源管理器中显示';
+    const entries = [
+      ['打开', enter, () => openItem(item)],
+      [revealLabel, `${mod}${enter}`, () => revealItem(item)],
+      null,
+      ['复制路径', `${shift}${mod}C`, () => copyText(item.path, '已复制路径')],
+      ['复制名称', '', () => copyText(item.name, '已复制名称')],
+      ['复制所在文件夹路径', '', () => copyText(item.parent, '已复制文件夹路径')],
+    ];
+    el.menu.replaceChildren(
+      ...entries.map((e) => {
+        if (!e) return document.createElement('hr');
+        const b = h('button');
+        b.type = 'button';
+        b.setAttribute('role', 'menuitem');
+        b.append(h('span', e[0]), h('kbd', e[1]));
+        b.onclick = () => {
+          hideMenu();
+          e[2]();
+        };
+        return b;
+      }),
+    );
+    el.menu.hidden = false;
+    const r = el.menu.getBoundingClientRect();
+    el.menu.style.left = `${Math.min(x, window.innerWidth - r.width - 4)}px`;
+    el.menu.style.top = `${Math.min(y, window.innerHeight - r.height - 4)}px`;
+  }
+
+  function hideMenu() {
+    el.menu.hidden = true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 事件绑定
+  // ---------------------------------------------------------------------------
+  function bindEvents() {
+    el.query.addEventListener('input', () => scheduleSearch());
+
+    el.caseBtn.onclick = () => {
+      state.caseSensitive = !state.caseSensitive;
+      saveSettings();
+      renderOptions();
+      scheduleSearch(0);
+    };
+    el.regexBtn.onclick = () => {
+      state.regex = !state.regex;
+      saveSettings();
+      renderOptions();
+      scheduleSearch(0);
+    };
+    el.hidden.onchange = () => {
+      state.hidden = el.hidden.checked;
+      saveSettings();
+      scheduleSearch(0);
+    };
+    el.kind.onclick = (e) => {
+      const b = e.target.closest('button[data-kind]');
+      if (!b || b.dataset.kind === state.kind) return;
+      state.kind = b.dataset.kind;
+      saveSettings();
+      renderOptions();
+      scheduleSearch(0);
+    };
+
+    el.addFolder.onclick = async () => {
+      try {
+        const dir = await backend.invoke('pick_folder');
+        if (dir && !state.roots.includes(dir)) {
+          state.roots = [...state.roots, dir];
+          saveSettings();
+          renderScope();
+          scheduleSearch(0);
+        }
+      } catch (err) {
+        toast(String(err));
+      }
+    };
+    el.presetHome.onclick = () => setRoots(state.info.home ? [state.info.home] : []);
+    el.presetAll.onclick = () => setRoots(state.info.localRoots);
+
+    el.bannerOpen.onclick = openPrivacySettings;
+    el.bannerClose.onclick = () => {
+      el.banner.hidden = true;
+      saveSettings({ bannerDismissed: true });
+    };
+
+    el.cancelBtn.onclick = cancelSearch;
+    el.warnBtn.onclick = () => {
+      el.warnPanel.hidden = !el.warnPanel.hidden;
+      if (!el.warnPanel.hidden) renderWarnings();
+    };
+    el.warnClose.onclick = () => (el.warnPanel.hidden = true);
+
+    el.header.onclick = (e) => {
+      const cell = e.target.closest('[data-sort]');
+      if (cell) setSort(cell.dataset.sort);
+    };
+
+    el.viewport.addEventListener('scroll', () => {
+      hideMenu();
+      renderRows();
+    });
+    new ResizeObserver(() => renderRows()).observe(el.viewport);
+
+    const rowIndex = (e) => {
+      const row = e.target.closest('.rows .row');
+      return row ? Number(row.dataset.index) : -1;
+    };
+    el.rows.addEventListener('mousedown', (e) => {
+      const i = rowIndex(e);
+      if (i >= 0) select(i, { scroll: false });
+    });
+    el.rows.addEventListener('dblclick', (e) => {
+      const i = rowIndex(e);
+      if (i >= 0) openItem(state.view[i]);
+    });
+    el.rows.addEventListener('contextmenu', (e) => {
+      const i = rowIndex(e);
+      if (i < 0) return;
+      e.preventDefault();
+      select(i, { scroll: false });
+      showMenu(e.clientX, e.clientY, state.view[i]);
+    });
+
+    // 列表“激活”样式：点了列表或用方向键操作时，选中行显示为强调色。
+    document.addEventListener('mousedown', (e) => {
+      if (!el.menu.contains(e.target)) hideMenu();
+      el.app.classList.toggle('list-active', !!e.target.closest('.rows'));
+    });
+
+    document.addEventListener('contextmenu', (e) => {
+      // 输入框保留系统菜单（复制、粘贴）；其他地方不显示浏览器默认菜单。
+      if (e.target !== el.query) e.preventDefault();
+    });
+
+    document.addEventListener('keydown', onKeyDown);
+  }
+
+  function onKeyDown(e) {
+    const mod = modKey(e);
+    const key = e.key;
+
+    if (mod && !e.shiftKey && key.toLowerCase() === 'f') {
+      e.preventDefault();
+      el.query.focus();
+      el.query.select();
+      return;
+    }
+    if (key === 'Escape') {
+      if (!el.menu.hidden) hideMenu();
+      else if (!el.warnPanel.hidden) el.warnPanel.hidden = true;
+      else if (state.running) cancelSearch();
+      else {
+        el.query.focus();
+        el.query.select();
+      }
+      return;
+    }
+    if (!el.menu.hidden) return;
+
+    const page = Math.max(1, Math.floor(el.viewport.clientHeight / ROW_H) - 1);
+    const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page };
+    if (key in moves && !e.altKey && !mod) {
+      e.preventDefault();
+      el.app.classList.add('list-active');
+      select(state.selected < 0 ? 0 : state.selected + moves[key]);
+      return;
+    }
+    if ((key === 'Home' || key === 'End') && document.activeElement !== el.query) {
+      e.preventDefault();
+      select(key === 'Home' ? 0 : state.view.length - 1);
+      return;
+    }
+    if (key === 'Enter') {
+      e.preventDefault();
+      if (state.selected < 0) {
+        if (state.view.length > 0) select(0);
+        return;
+      }
+      if (mod) revealItem();
+      else openItem();
+      return;
+    }
+    if (mod && e.shiftKey && key.toLowerCase() === 'c') {
+      e.preventDefault();
+      const item = selectedItem();
+      if (item) copyText(item.path, '已复制路径');
+    }
+  }
+
+  function setRoots(roots) {
+    state.roots = [...new Set(roots)];
+    saveSettings();
+    renderScope();
+    scheduleSearch(0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 格式化与小工具
+  // ---------------------------------------------------------------------------
+  function h(tag, text, className) {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (className) n.className = className;
+    return n;
+  }
+
+  const numFmt = new Intl.NumberFormat('zh-CN');
+  const fmtNum = (n) => numFmt.format(n);
+  const fmtSecs = (ms) => `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} 秒`;
+
+  function formatSize(bytes) {
+    if (bytes == null) return '';
+    if (bytes < 1024) return `${bytes} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = bytes;
+    let u = -1;
+    do {
+      v /= 1024;
+      u++;
+    } while (v >= 1024 && u < units.length - 1);
+    return `${v.toFixed(v < 10 ? 1 : 0)} ${units[u]}`;
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  function formatTime(ms) {
+    if (ms == null) return '';
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function displayDir(dir) {
+    const home = state.info.home;
+    if (home && state.info.platform !== 'windows') {
+      if (dir === home) return '~';
+      if (dir.startsWith(`${home}/`)) return `~${dir.slice(home.length)}`;
+    }
+    return dir;
+  }
+
+  function rootLabel(root) {
+    if (root === state.info.home) return state.info.platform === 'windows' ? `主目录（${root}）` : '主目录 ~';
+    if (root === '/') return '/（整个磁盘）';
+    if (/^[A-Za-z]:\\?$/.test(root)) return `${root.slice(0, 2)} 盘`;
+    return displayDir(root);
+  }
+
+  let toastTimer = 0;
+  function toast(message) {
+    el.toast.textContent = message;
+    el.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (el.toast.hidden = true), 1800);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 启动
+  // ---------------------------------------------------------------------------
+  async function init() {
+    const saved = loadSettings();
+    try {
+      state.info = await backend.invoke('app_info');
+    } catch (err) {
+      toast(String(err));
+    }
+    if (state.roots.length === 0 && state.info.home) state.roots = [state.info.home];
+    document.documentElement.dataset.platform = state.info.platform;
+    el.banner.hidden = !(isMac() && state.info.fullDiskAccess === false && !saved.bannerDismissed);
+
+    bindEvents();
+    renderScope();
+    renderOptions();
+    renderAll();
+    el.query.focus();
+  }
+
+  init();
+})();

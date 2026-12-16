@@ -23,6 +23,27 @@ pub fn permission_hint() -> Option<&'static str> {
     imp::permission_hint()
 }
 
+/// macOS 上本程序（或启动它的终端）是否有"完全磁盘访问权限"。
+/// 其他平台、或无法判断时返回 `None`。
+pub fn has_full_disk_access() -> Option<bool> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // `~/Library/Safari` 受隐私保护，只有获得完全磁盘访问权限才能读取。
+    let probe = PathBuf::from(std::env::var_os("HOME")?).join("Library/Safari");
+    match std::fs::read_dir(probe) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// 打开系统中"完全磁盘访问权限"设置页面的 URL（仅 macOS）。
+pub fn privacy_settings_url() -> Option<&'static str> {
+    cfg!(target_os = "macos")
+        .then_some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+}
+
 /// 默认扫描线程数（用户未指定时）。0 表示交给遍历库自动决定。
 ///
 /// macOS（APFS）上多个线程同时读目录会在内核里争锁：实测 12 核机器上 3–4 个线程

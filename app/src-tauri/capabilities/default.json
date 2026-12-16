@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口：只需要 Tauri 核心能力（命令调用、Channel）。打开文件、剪贴板、对话框都通过本应用自己的 Rust 命令完成，前端不能直接调用这些插件。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
