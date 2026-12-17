@@ -121,7 +121,7 @@
 - Tauri 2 使用系统 WebView（macOS 的 WKWebView、Windows 的 WebView2），安装包小；自带打包、签名、自动更新工具链；
 - CLI 可编译成单个无依赖的可执行文件。
 
-GUI 前端：~~TypeScript + Svelte~~ → **原生 HTML / CSS / JavaScript，无构建步骤**（M2 实施时调整）。理由：界面规模小（搜索框、筛选、列表、状态栏），原生 JS 足够；不引入 Node.js / npm 工具链，`cargo run` 即可启动，CI 只需 Rust。结果列表为自写的虚拟滚动（DOM 中只保留可见的几十行）：实测 10.7 万条结果时滚动约 1 ms/次，按名称排序约 210 ms。界面变复杂后（M3 设置页等）可再迁移到 Svelte，Rust 侧不受影响。
+GUI 前端：~~TypeScript + Svelte~~ → **原生 HTML / CSS / JavaScript，无构建步骤**（M2 实施时调整）。理由：界面规模小（搜索框、筛选、列表、状态栏），原生 JS 足够；不引入 Node.js / npm 工具链，`cargo run` 即可启动，CI 只需 Rust。结果列表为自写的虚拟滚动（DOM 中只保留可见的几十行）：实测 10.7 万条结果时滚动约 1 ms/次，按名称排序约 210 ms。界面变复杂后可再迁移到 Svelte，Rust 侧不受影响（M3 加入筛选面板、设置页后仍用原生 JS，`app.js` 约 1200 行）。
 
 > 如果对 Rust 不熟，换成 Go + Wails，整体架构和模块划分不变。
 
@@ -228,6 +228,15 @@ GUI 里所有筛选既可以用控件设置，也可以直接写在搜索框里�
 | `in:~/Documents` | 搜索范围（可多个） |
 | `path:` 前缀或关键字中含路径分隔符 | 对完整路径而不是文件名做匹配 |
 
+实现（M3，`searcher-core/src/syntax.rs`）补充说明：
+
+- 筛选名不区分大小写；不认识的 `xxx:` 按普通关键字处理（`C:`、`12:30` 不会报错）；值为空（正在输入 `ext:`）时忽略。
+- 整个 token 用引号括起来按字面处理：`"ext:pdf"` 查找名称含 `ext:pdf` 的项。
+- `re:` 和 `path:` 可以取反（`-path:node_modules`）；其他筛选条件取反会报错。
+- 多个 `ext:` 合并，多个 `size:` / `modified:` 取交集，`in:` 可写多个。
+- 与界面控件的关系：搜索框里写了的条件**覆盖**界面上的同类设置（类型按钮、筛选面板、范围标签），没写的沿用界面设置。
+- 正则模式（`.*` 按钮）下整段文本作为一个正则，不解析筛选条件；需要正则加筛选时用 `re:` 前缀。
+
 ### 5.3 匹配器与过滤器链
 
 过滤器按"便宜 → 昂贵"排序，尽早淘汰：
@@ -328,8 +337,8 @@ pub trait Platform {
 | 云端占位文件 | OneDrive 按需文件 | iCloud 未下载文件 | 只读元数据不会触发下载；内容搜索（P2）必须跳过这类文件 |
 | 默认排除 | `$Recycle.Bin`、`System Volume Information`、`C:\Windows\WinSxS` | `/System/Volumes/Data`、`/private/var/vm`、`/dev`、`~/.Trash` | 内置列表，用户可修改 |
 | 打开 / 定位 | `ShellExecute`；`explorer /select,<路径>` | `open <路径>`；`open -R <路径>` | 平台层封装 |
-| 配置目录 | `%APPDATA%\Searcher\` | `~/Library/Application Support/Searcher/` | 用 `directories` crate 获取 |
-| 日志目录 | `%LOCALAPPDATA%\Searcher\logs\` | `~/Library/Logs/Searcher/` | 同上 |
+| 配置目录 | `%APPDATA%\com.dapaonline.searcher\` | `~/Library/Application Support/com.dapaonline.searcher/` | 由 Tauri 按应用标识符获取（M3 实施时调整） |
+| 日志目录 | `%LOCALAPPDATA%\Searcher\logs\` | `~/Library/Logs/Searcher/` | 尚未实现，届时与配置目录用同一套规则 |
 
 ---
 
@@ -395,7 +404,7 @@ searcher -t d -H --json node_modules ~/projects
 ```
 
 - **搜索框**：支持 5.2 的查询语法；`[Aa]` 切换大小写，`[.*]` 切换正则；
-- **筛选面板**：展开后用控件设置扩展名、大小、时间、排除规则，和搜索框文本双向同步；
+- **筛选面板**：展开后用控件设置扩展名、大小、时间、最大深度。~~和搜索框文本双向同步~~（M3 实施时简化）：两者各自独立，搜索框里写了的同类条件优先；面板有生效条件时“筛选”按钮上显示数量。排除规则放在设置里；
 - **结果列表**：虚拟滚动、点击表头排序、匹配部分高亮；
 - **状态栏**：命中数、扫描量、耗时、警告数（点击可查看无权限目录列表）；
 - **快捷键**：
@@ -415,26 +424,28 @@ searcher -t d -H --json node_modules ~/projects
 
 ## 8. 配置
 
-配置文件为 TOML，位置见第 6 节：
+配置文件为 TOML（M3 已实现，`app/src-tauri/src/settings.rs`），由图形界面的设置对话框读写，也可以手工编辑。
+位置由 Tauri 按应用标识符决定：macOS 为 `~/Library/Application Support/com.dapaonline.searcher/config.toml`，
+Windows 为 `%APPDATA%\com.dapaonline.searcher\config.toml`。缺少的项取默认值，多余的项忽略；文件有误时使用默认设置并提示，不覆盖原文件。
 
 ```toml
 [search]
-default_roots   = ["~"]
-include_hidden  = false
-follow_symlinks = false
-smart_case      = true
-excludes        = ["**/node_modules", "**/.git"]
-max_results     = 100000
-threads         = 0            # 0 = 自动
-
-[index]                        # 阶段二
-enabled = false
-roots   = ["~"]
+follow_symlinks      = false
+same_file_system     = false   # 不进入其他磁盘和挂载点
+use_default_excludes = true    # 平台默认排除列表（回收站、/System/Volumes/Data 等）
+excludes             = []      # 例：["node_modules", ".git", "~/Library/Caches"]
+max_results          = 100000  # 100 ~ 1000000
+threads              = 0       # 0 = 自动
 
 [ui]
-theme    = "system"            # system | light | dark
-language = "zh-CN"
+theme = "system"               # system | light | dark
 ```
+
+与最初设想的差异：
+
+- 当前搜索范围、包含隐藏项、类型、大小写 / 正则开关、筛选面板、收藏的文件夹和搜索历史属于界面状态，保存在 WebView 的 localStorage 里（只在本机），不写进配置文件；因此没有 `default_roots`、`include_hidden`，首次启动默认搜索主目录。
+- `smart_case` 由搜索框的 `Aa` 按钮控制；`language` 暂不需要（界面只有中文）；`[index]` 留到 M4。
+- 命令行版本暂不读取配置文件，所有选项通过参数指定。
 
 ---
 
@@ -509,7 +520,7 @@ searcher/
 | M0 | 项目骨架、workspace、CI（两平台构建 + 测试） | 0.5 周 | 能在两平台编译的空项目 |
 | M1 | 核心引擎 + CLI：F1–F7，跨平台差异处理，单元 / 集成测试 | 1–2 周 | 可用的 CLI 版本 |
 | M2 | GUI 基础版：搜索框、流式结果列表、取消、打开 / 定位、权限提示 | 2 周 | 可用的 GUI 版本（已完成基础版，待两平台实机验证） |
-| M3 | 增强筛选：F9–F15，查询语法、设置页 | 1–2 周 | 功能完整的 v1.0 |
+| M3 | 增强筛选：F9–F15，查询语法、设置页 | 1–2 周 | 功能完整的 v1.0（已完成：搜索框筛选语法、筛选面板、CSV / JSON 导出、设置文件与设置页、主题、搜索历史、收藏文件夹；待两平台实机验证） |
 | M4 | 索引即时搜索：F16，快照持久化、文件监听 | 2–3 周 | v1.1 |
 | M5 | 打包发布：签名、公证、安装包、自动更新 | 1 周 | 正式安装包 |
 | 可选 | 内容搜索、拼音匹配、全局快捷键、托盘 | — | — |

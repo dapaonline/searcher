@@ -18,6 +18,26 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     imp::same_path(a, b)
 }
 
+/// 用户主目录（macOS / Linux 取 `HOME`，Windows 取 `USERPROFILE`）。
+pub fn home_dir() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+/// 展开开头的 `~`（`~`、`~/x`，Windows 上也接受 `~\x`）。其他写法原样返回。
+pub fn expand_tilde(path: &str) -> PathBuf {
+    let rest = match path.strip_prefix('~') {
+        Some("") => Some(""),
+        Some(r) if r.starts_with('/') || (cfg!(windows) && r.starts_with('\\')) => Some(&r[1..]),
+        _ => None,
+    };
+    match (rest, home_dir()) {
+        (Some(""), Some(home)) => home,
+        (Some(r), Some(home)) => home.join(r),
+        _ => PathBuf::from(path),
+    }
+}
+
 /// 遇到"无权限"错误时给用户的提示。
 pub fn permission_hint() -> Option<&'static str> {
     imp::permission_hint()
@@ -30,7 +50,7 @@ pub fn has_full_disk_access() -> Option<bool> {
         return None;
     }
     // `~/Library/Safari` 受隐私保护，只有获得完全磁盘访问权限才能读取。
-    let probe = PathBuf::from(std::env::var_os("HOME")?).join("Library/Safari");
+    let probe = home_dir()?.join("Library/Safari");
     match std::fs::read_dir(probe) {
         Ok(_) => Some(true),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(false),

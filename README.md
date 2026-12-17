@@ -2,7 +2,7 @@
 
 跨平台（Windows / macOS）的文件、文件夹查找工具。设计说明见 [DESIGN.md](DESIGN.md)。
 
-当前进度：M2，核心引擎、命令行版本和图形界面基础版已完成。
+当前进度：M3，核心引擎、命令行版本和图形界面（含筛选、导出、设置、历史与收藏）已完成。
 
 ## 构建
 
@@ -16,8 +16,26 @@ cargo run -p searcher-app               # 启动图形界面（调试版）
 ## 图形界面
 
 - 输入即搜：空格分隔多个关键字，`-词` 排除，`*.pdf` 通配符，`"年度 报告"` 作为整体；`Aa` 区分大小写，`.*` 正则。
-- 范围：默认主目录，可添加多个文件夹，或选“所有本地磁盘”。
-- 结果：边搜边显示，点击表头排序，匹配部分高亮；最多保留 10 万条。
+- 搜索框里可以直接写筛选条件：
+
+| 写法 | 含义 |
+| --- | --- |
+| `ext:pdf,docx` | 扩展名 |
+| `size:>10MB`、`size:1MB..1GB` | 大小（只匹配文件） |
+| `modified:<7d`、`modified:>1y`、`modified:2026-01-01..2026-06-30` | 修改时间 |
+| `type:file` / `type:dir` | 类型 |
+| `in:~/Documents`、`in:"D:\My Files"` | 搜索范围（可写多个，会替代上方选择的范围） |
+| `re:^IMG_\d+$` | 单个关键字用正则 |
+| `path:src/*.rs`，或关键字里带 `/` | 匹配完整路径而不是名称 |
+
+- 筛选面板（工具栏“筛选”）：扩展名、大小、修改时间、最大深度。搜索框里写了的同类条件优先。
+- 范围：默认主目录，可添加多个文件夹，或选“所有本地磁盘”；点范围标签上的 ☆ 收藏，之后在“常用文件夹”里一键选择。
+- 结果：边搜边显示，点击表头排序，匹配部分高亮；“导出”可按当前排序导出为 CSV（Excel 可直接打开）或 JSON。
+- 搜索历史：搜索框右侧的时钟按钮；只保存在本机。
+- 设置（工具栏齿轮或 `⌘,`）：主题、跟随符号链接、不进入其他磁盘、系统目录排除、自定义排除规则、最多结果数、扫描线程数。
+  保存在配置文件里，也可以直接编辑：
+  - macOS：`~/Library/Application Support/com.dapaonline.searcher/config.toml`
+  - Windows：`%APPDATA%\com.dapaonline.searcher\config.toml`
 - 快捷键（Windows 上 ⌘ 换成 Ctrl）：
 
 | 操作 | 快捷键 |
@@ -27,15 +45,16 @@ cargo run -p searcher-app               # 启动图形界面（调试版）
 | 复制路径 | `⇧⌘C` |
 | 上下移动选择 | `↑` `↓` `PageUp` `PageDown` |
 | 聚焦搜索框 | `⌘F` |
-| 取消搜索 | `Esc` |
+| 设置 | `⌘,` |
+| 取消搜索 / 关闭菜单和对话框 | `Esc` |
 
 - 右键菜单：打开、显示所在位置、复制路径 / 名称 / 所在文件夹。
 - macOS 上没有“完全磁盘访问权限”时，顶部会提示并提供“打开系统设置”按钮。
 
-只改界面时，可以不启动应用，直接在浏览器里预览（使用 `app/ui/mock.js` 的模拟数据）：
+只改界面时，可以不启动应用，直接在浏览器里预览（使用 `app/ui/mock.js` 的模拟数据；浏览器里没有系统的文件选择器和保存对话框，这两项是模拟的）：
 
 ```bash
-python3 -m http.server 8799 --bind 127.0.0.1 --directory app/ui
+python3 scripts/preview.py
 ```
 
 然后打开 `http://127.0.0.1:8799/`。可加参数 `?n=200000`（条目数）、`?platform=windows`、`?fda=1`。
@@ -92,8 +111,9 @@ cargo fmt --all
 ```
 crates/searcher-core   核心引擎：查询模型、匹配、排除、并行遍历、搜索服务、平台抽象层
 crates/searcher-cli    命令行程序 `searcher`
-app/src-tauri          图形界面后端（Tauri 命令：搜索、取消、打开、定位、复制）
+app/src-tauri          图形界面后端（Tauri 命令：搜索、取消、打开、定位、复制、设置、导出）
 app/ui                 图形界面前端（原生 HTML/CSS/JS，无构建步骤）
+scripts/preview.py     在浏览器里预览界面（不缓存的本地静态服务器）
 ```
 
 应用图标由 `app/src-tauri/icons/generate.py` 生成（只用 Python 标准库）。

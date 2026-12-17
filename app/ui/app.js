@@ -7,6 +7,10 @@
   const DEBOUNCE_MS = 150;
   const SORT_THROTTLE_MS = 300;
   const MAX_WARNINGS_KEPT = 500;
+  const MAX_HISTORY = 30;
+  const HISTORY_SETTLE_MS = 1500;
+  /** 搜索框里的筛选写法（与 Rust 侧 syntax.rs 一致），这些不参与高亮。 */
+  const FILTER_TOKEN = /^-?(type|kind|ext|size|modified|mtime|in|re|regex|path):/i;
 
   const tauri = window.__TAURI__;
   const backend = tauri ? { invoke: tauri.core.invoke, Channel: tauri.core.Channel } : window.SearcherMock;
@@ -21,6 +25,29 @@
     addFolder: $('add-folder'),
     presetHome: $('preset-home'),
     presetAll: $('preset-all'),
+    favoritesBtn: $('favorites-btn'),
+    historyBtn: $('history-btn'),
+    filterBtn: $('filter-btn'),
+    filterCount: $('filter-count'),
+    exportBtn: $('export-btn'),
+    settingsBtn: $('settings-btn'),
+    filterPanel: $('filter-panel'),
+    fExt: $('f-ext'),
+    fSize: $('f-size'),
+    fSizeCustom: $('f-size-custom'),
+    fModified: $('f-modified'),
+    fModifiedCustom: $('f-modified-custom'),
+    fDepth: $('f-depth'),
+    fClear: $('f-clear'),
+    settings: $('settings'),
+    settingsForm: $('settings-form'),
+    settingsClose: $('settings-close'),
+    settingsCancel: $('settings-cancel'),
+    settingsReveal: $('settings-reveal'),
+    settingsError: $('settings-error'),
+    defaultExcludesHint: $('default-excludes-hint'),
+    historySummary: $('history-summary'),
+    historyClear: $('history-clear'),
     kind: $('kind'),
     hidden: $('hidden'),
     banner: $('banner'),
@@ -50,6 +77,13 @@
     caseSensitive: false,
     regex: false,
     hidden: false,
+    filters: { ext: '', size: '', sizeCustom: '', modified: '', modifiedCustom: '', depth: '' },
+    filterOpen: false,
+    favorites: [],
+    history: [],
+    // 配置文件中的设置（Rust 侧 settings.rs）
+    settings: null,
+    settingsPath: '',
     // 当前搜索
     searchId: 0,
     text: '',
@@ -74,31 +108,64 @@
   const modKey = (e) => (isMac() ? e.metaKey : e.ctrlKey);
 
   // ---------------------------------------------------------------------------
-  // 设置的保存与读取（仅本机，失败时忽略）
+  // 界面状态的保存与读取（仅本机 localStorage，失败时忽略）。
+  // 偏好设置在配置文件里，见"设置对话框"。
   // ---------------------------------------------------------------------------
   const STORE_KEY = 'searcher.settings.v1';
-  function loadSettings() {
+  const HISTORY_KEY = 'searcher.history.v1';
+  const THEME_KEY = 'searcher.theme';
+  const readJson = (key, fallback) => {
     try {
-      const s = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-      if (Array.isArray(s.roots)) state.roots = s.roots.filter((r) => typeof r === 'string');
-      if (['any', 'file', 'dir'].includes(s.kind)) state.kind = s.kind;
-      state.caseSensitive = !!s.caseSensitive;
-      state.regex = !!s.regex;
-      state.hidden = !!s.hidden;
-      return s;
+      return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback;
     } catch {
-      return {};
+      return fallback;
     }
-  }
-  function saveSettings(extra = {}) {
+  };
+  const writeJson = (key, value) => {
     try {
-      const prev = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-      const { roots, kind, caseSensitive, regex, hidden } = state;
-      localStorage.setItem(STORE_KEY, JSON.stringify({ ...prev, roots, kind, caseSensitive, regex, hidden, ...extra }));
+      localStorage.setItem(key, JSON.stringify(value));
     } catch {
       /* 存储不可用时不影响使用 */
     }
+  };
+  const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string') : []);
+
+  function loadSettings() {
+    const s = readJson(STORE_KEY, {});
+    state.roots = strings(s.roots);
+    if (['any', 'file', 'dir'].includes(s.kind)) state.kind = s.kind;
+    state.caseSensitive = !!s.caseSensitive;
+    state.regex = !!s.regex;
+    state.hidden = !!s.hidden;
+    state.favorites = strings(s.favorites);
+    state.filterOpen = !!s.filterOpen;
+    if (s.filters && typeof s.filters === 'object') {
+      for (const k of Object.keys(state.filters)) {
+        if (typeof s.filters[k] === 'string') state.filters[k] = s.filters[k];
+      }
+    }
+    state.history = strings(readJson(HISTORY_KEY, [])).slice(0, MAX_HISTORY);
+    return s;
   }
+  function saveSettings(extra = {}) {
+    const prev = readJson(STORE_KEY, {});
+    const { roots, kind, caseSensitive, regex, hidden, favorites, filters, filterOpen } = state;
+    writeJson(STORE_KEY, { ...prev, roots, kind, caseSensitive, regex, hidden, favorites, filters, filterOpen, ...extra });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 主题：设置为"跟随系统"时跟随 prefers-color-scheme。缓存一份到 localStorage，
+  // 启动时先同步应用，避免读到配置文件之前闪一下浅色。
+  // ---------------------------------------------------------------------------
+  const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  let themeSetting = readJson(THEME_KEY, 'system');
+  function applyTheme(setting = themeSetting) {
+    themeSetting = setting;
+    const dark = setting === 'dark' || (setting !== 'light' && darkQuery.matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  }
+  darkQuery.addEventListener('change', () => applyTheme());
+  applyTheme();
 
   // ---------------------------------------------------------------------------
   // 搜索
@@ -157,6 +224,7 @@
           caseSensitive: state.caseSensitive,
           regex: state.regex,
           includeHidden: state.hidden,
+          ...filterRequest(),
         },
         searchId: id,
         onEvent: channel,
@@ -194,6 +262,7 @@
       case 'done':
         state.running = false;
         state.done = ev;
+        if (!ev.cancelled) scheduleHistory(state.text);
         state.lastSortAt = 0; // 结束时强制按当前排序重排
         scheduleRender();
         break;
@@ -385,12 +454,18 @@
         '<tr><td><code>"年度 报告"</code></td><td>引号内作为一个整体</td></tr>' +
         '<tr><td><code>报告 -草稿</code></td><td>排除名称含“草稿”的项</td></tr>' +
         '<tr><td><code>*.pdf</code></td><td>通配符：* 任意字符，? 单个字符</td></tr>' +
-        '<tr><td><code>.*</code> 按钮</td><td>使用正则表达式</td></tr>' +
+        '<tr><td><code>ext:pdf,docx</code></td><td>扩展名</td></tr>' +
+        '<tr><td><code>size:&gt;10MB</code></td><td>大小，也可写 <code>size:1MB..1GB</code></td></tr>' +
+        '<tr><td><code>modified:&lt;7d</code></td><td>7 天内修改过，也可写日期区间</td></tr>' +
+        '<tr><td><code>type:dir</code> <code>in:~/Documents</code></td><td>类型、搜索范围</td></tr>' +
+        '<tr><td><code>path:src/*.rs</code></td><td>匹配完整路径</td></tr>' +
+        '<tr><td><code>.*</code> 按钮</td><td>整段按正则表达式处理</td></tr>' +
         '</table>';
     } else if (state.running) {
       box.replaceChildren(h('h2', '正在搜索…'));
     } else {
-      box.replaceChildren(h('h2', '没有找到匹配的项目'), h('div', '可以试试换个关键字、扩大搜索范围，或勾选“包含隐藏项”。'));
+      const tip = activeFilterCount() > 0 ? '筛选面板中有生效的条件，可以试试清除筛选。' : '可以试试换个关键字、扩大搜索范围，或勾选“包含隐藏项”。';
+      box.replaceChildren(h('h2', '没有找到匹配的项目'), h('div', tip));
     }
   }
 
@@ -417,6 +492,7 @@
     }
     el.status.textContent = text;
 
+    el.exportBtn.disabled = state.view.length === 0;
     el.warnBtn.hidden = state.warnCount === 0;
     el.warnBtn.textContent = `跳过 ${fmtNum(state.warnCount)} 个无法访问的路径`;
     if (!el.warnPanel.hidden) renderWarnings();
@@ -445,6 +521,7 @@
   function renderScope() {
     const chips = state.roots.map((root) => {
       const chip = h('span', null, 'chip');
+      chip.style.paddingLeft = '3px';
       chip.title = root;
       const remove = h('button', '×');
       remove.type = 'button';
@@ -455,7 +532,12 @@
         renderScope();
         scheduleSearch(0);
       };
-      chip.append(h('span', rootLabel(root)), remove);
+      const fav = state.favorites.includes(root);
+      const star = h('button', fav ? '★' : '☆', fav ? 'star on' : 'star');
+      star.type = 'button';
+      star.title = fav ? '取消收藏' : '收藏到“常用文件夹”';
+      star.onclick = () => toggleFavorite(root);
+      chip.append(star, h('span', rootLabel(root)), remove);
       return chip;
     });
     if (chips.length === 0) chips.push(h('span', '（未选择）', 'label'));
@@ -488,7 +570,7 @@
       let t = quoted ?? m[3];
       if (quoted === undefined) {
         if (t.startsWith('-') && t.length > 1) continue;
-        if (/[*?[]/.test(t)) continue;
+        if (/[*?[/]/.test(t) || FILTER_TOKEN.test(t)) continue;
       }
       t = t.normalize('NFC');
       if (!t) continue;
@@ -576,36 +658,277 @@
     const shift = isMac() ? '⇧' : 'Shift+';
     const enter = isMac() ? '↩' : 'Enter';
     const revealLabel = isMac() ? '在 Finder 中显示' : '在资源管理器中显示';
-    const entries = [
-      ['打开', enter, () => openItem(item)],
-      [revealLabel, `${mod}${enter}`, () => revealItem(item)],
+    openMenu(x, y, [
+      { label: '打开', hint: enter, onClick: () => openItem(item) },
+      { label: revealLabel, hint: `${mod}${enter}`, onClick: () => revealItem(item) },
       null,
-      ['复制路径', `${shift}${mod}C`, () => copyText(item.path, '已复制路径')],
-      ['复制名称', '', () => copyText(item.name, '已复制名称')],
-      ['复制所在文件夹路径', '', () => copyText(item.parent, '已复制文件夹路径')],
-    ];
+      { label: '复制路径', hint: `${shift}${mod}C`, onClick: () => copyText(item.path, '已复制路径') },
+      { label: '复制名称', onClick: () => copyText(item.name, '已复制名称') },
+      { label: '复制所在文件夹路径', onClick: () => copyText(item.parent, '已复制文件夹路径') },
+    ]);
+  }
+
+  /**
+   * 显示一个弹出菜单。entries 的每一项：null 为分隔线；{ head } 为小标题；{ empty } 为空提示；
+   * 其余为 { label, hint, title, onClick, onRemove }（有 onRemove 时右侧显示 ×）。
+   */
+  function openMenu(x, y, entries, { wide = false, owner = null } = {}) {
+    el.menu.classList.toggle('wide', wide);
+    el.menu._owner = owner;
     el.menu.replaceChildren(
       ...entries.map((e) => {
         if (!e) return document.createElement('hr');
+        if (e.head) return h('div', e.head, 'menu-head');
+        if (e.empty) return h('div', e.empty, 'menu-empty');
         const b = h('button');
         b.type = 'button';
         b.setAttribute('role', 'menuitem');
-        b.append(h('span', e[0]), h('kbd', e[1]));
+        if (e.title) b.title = e.title;
+        b.append(h('span', e.label), h('kbd', e.hint || ''));
         b.onclick = () => {
           hideMenu();
-          e[2]();
+          e.onClick();
         };
-        return b;
+        if (!e.onRemove) return b;
+        const wrap = h('div', null, 'item');
+        const removeBtn = h('button', '×', 'remove');
+        removeBtn.type = 'button';
+        removeBtn.title = '移除';
+        removeBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          e.onRemove();
+        };
+        wrap.append(b, removeBtn);
+        return wrap;
       }),
     );
     el.menu.hidden = false;
     const r = el.menu.getBoundingClientRect();
-    el.menu.style.left = `${Math.min(x, window.innerWidth - r.width - 4)}px`;
-    el.menu.style.top = `${Math.min(y, window.innerHeight - r.height - 4)}px`;
+    el.menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
+    el.menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  }
+
+  /** 在按钮下方弹出菜单；再次点击同一个按钮时关闭。 */
+  function toggleMenuBelow(button, build, opts = {}) {
+    if (!el.menu.hidden && el.menu._owner === button) {
+      hideMenu();
+      return;
+    }
+    const r = button.getBoundingClientRect();
+    openMenu(r.left, r.bottom + 4, build(), { ...opts, owner: button });
   }
 
   function hideMenu() {
     el.menu.hidden = true;
+    el.menu._owner = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 筛选面板
+  // ---------------------------------------------------------------------------
+  const presetValue = (select, value) => [...select.options].some((o) => o.value === value && value !== 'custom');
+
+  /** 筛选面板对应的请求字段。 */
+  function filterRequest() {
+    const f = state.filters;
+    const depth = Number.parseInt(f.depth, 10);
+    return {
+      extensions: f.ext,
+      size: f.size === 'custom' ? f.sizeCustom : f.size,
+      modified: f.modified === 'custom' ? f.modifiedCustom : f.modified,
+      maxDepth: Number.isFinite(depth) && depth > 0 ? depth : null,
+    };
+  }
+
+  function activeFilterCount() {
+    const r = filterRequest();
+    return [r.extensions.trim(), r.size.trim(), r.modified.trim(), r.maxDepth].filter(Boolean).length;
+  }
+
+  function renderFilters() {
+    const f = state.filters;
+    el.filterPanel.hidden = !state.filterOpen;
+    el.filterBtn.setAttribute('aria-pressed', String(state.filterOpen));
+    const n = activeFilterCount();
+    el.filterCount.hidden = n === 0;
+    el.filterCount.textContent = String(n);
+    if (document.activeElement !== el.fExt) el.fExt.value = f.ext;
+    el.fSize.value = presetValue(el.fSize, f.size) ? f.size : f.size ? 'custom' : '';
+    el.fSizeCustom.hidden = el.fSize.value !== 'custom';
+    if (document.activeElement !== el.fSizeCustom) el.fSizeCustom.value = f.sizeCustom;
+    el.fModified.value = presetValue(el.fModified, f.modified) ? f.modified : f.modified ? 'custom' : '';
+    el.fModifiedCustom.hidden = el.fModified.value !== 'custom';
+    if (document.activeElement !== el.fModifiedCustom) el.fModifiedCustom.value = f.modifiedCustom;
+    if (document.activeElement !== el.fDepth) el.fDepth.value = f.depth;
+  }
+
+  function onFilterInput() {
+    const f = state.filters;
+    f.ext = el.fExt.value;
+    f.size = el.fSize.value;
+    f.sizeCustom = el.fSizeCustom.value;
+    f.modified = el.fModified.value;
+    f.modifiedCustom = el.fModifiedCustom.value;
+    f.depth = el.fDepth.value;
+    saveSettings();
+    renderFilters();
+    scheduleSearch();
+  }
+
+  function clearFilters() {
+    state.filters = { ext: '', size: '', sizeCustom: '', modified: '', modifiedCustom: '', depth: '' };
+    saveSettings();
+    renderFilters();
+    scheduleSearch(0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 搜索历史与收藏的文件夹
+  // ---------------------------------------------------------------------------
+  let historyTimer = 0;
+  /** 搜索结束后，如果关键字停留一会儿没再改，就记入历史。 */
+  function scheduleHistory(text) {
+    clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => {
+      if (el.query.value === text) addHistory(text);
+    }, HISTORY_SETTLE_MS);
+  }
+
+  function addHistory(text) {
+    const t = text.trim();
+    if (!t) return;
+    state.history = [t, ...state.history.filter((x) => x !== t)].slice(0, MAX_HISTORY);
+    writeJson(HISTORY_KEY, state.history);
+  }
+
+  function removeHistory(text) {
+    state.history = state.history.filter((x) => x !== text);
+    writeJson(HISTORY_KEY, state.history);
+  }
+
+  function historyEntries() {
+    if (state.history.length === 0) return [{ empty: '还没有搜索历史' }];
+    return [
+      { head: '最近搜索' },
+      ...state.history.map((t) => ({
+        label: t,
+        title: t,
+        onClick: () => {
+          el.query.value = t;
+          el.query.focus();
+          scheduleSearch(0);
+        },
+        onRemove: () => {
+          removeHistory(t);
+          toggleMenuBelow(el.historyBtn, historyEntries, { wide: true }); // 关闭
+          toggleMenuBelow(el.historyBtn, historyEntries, { wide: true }); // 重新打开
+        },
+      })),
+      null,
+      {
+        label: '清除搜索历史',
+        onClick: () => {
+          state.history = [];
+          writeJson(HISTORY_KEY, state.history);
+        },
+      },
+    ];
+  }
+
+  function toggleFavorite(root) {
+    const on = state.favorites.includes(root);
+    state.favorites = on ? state.favorites.filter((r) => r !== root) : [...state.favorites, root];
+    saveSettings();
+    renderScope();
+    toast(on ? '已取消收藏' : '已收藏，可在“常用文件夹”里快速选择');
+  }
+
+  function favoriteEntries() {
+    if (state.favorites.length === 0) return [{ empty: '点范围标签上的 ☆ 收藏文件夹' }];
+    return [
+      { head: '点击只搜这个文件夹；⇧ 点击加入当前范围' },
+      ...state.favorites.map((root) => ({
+        label: displayDir(root),
+        title: root,
+        onClick: () => (lastClickShift ? setRoots([...state.roots, root]) : setRoots([root])),
+        onRemove: () => {
+          toggleFavorite(root);
+          hideMenu();
+        },
+      })),
+    ];
+  }
+  let lastClickShift = false;
+  document.addEventListener('click', (e) => (lastClickShift = e.shiftKey), true);
+
+  // ---------------------------------------------------------------------------
+  // 导出
+  // ---------------------------------------------------------------------------
+  async function exportResults(format) {
+    const rows = state.view.map(({ path, kind, size, modified }) => ({ path, kind, size, modified }));
+    if (rows.length === 0) return;
+    try {
+      const saved = await backend.invoke('export_results', { format, rows });
+      if (saved) toast(`已导出 ${fmtNum(rows.length)} 项到 ${displayDir(saved)}`, 3500);
+    } catch (err) {
+      toast(String(err), 4000);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 设置对话框
+  // ---------------------------------------------------------------------------
+  function openSettings() {
+    hideMenu();
+    const s = state.settings;
+    if (!s) return;
+    const form = el.settingsForm.elements;
+    form.theme.value = s.ui.theme;
+    form.follow_symlinks.checked = s.search.follow_symlinks;
+    form.same_file_system.checked = s.search.same_file_system;
+    form.use_default_excludes.checked = s.search.use_default_excludes;
+    form.excludes.value = s.search.excludes.join('\n');
+    form.max_results.value = s.search.max_results;
+    form.threads.value = s.search.threads;
+    el.defaultExcludesHint.textContent =
+      state.info.platform === 'windows' ? '回收站、WinSxS 等' : isMac() ? '/System/Volumes/Data、废纸篓等' : '/proc、/sys 等';
+    el.settingsReveal.title = state.settingsPath;
+    el.historySummary.textContent = `已记录 ${state.history.length} 条（只保存在本机）`;
+    el.settingsError.hidden = true;
+    el.settings.hidden = false;
+    form.theme.focus();
+  }
+
+  function closeSettings() {
+    el.settings.hidden = true;
+    applyTheme(state.settings?.ui.theme ?? 'system'); // 撤销未保存的主题预览
+    el.query.focus();
+  }
+
+  async function submitSettings(e) {
+    e.preventDefault();
+    const form = el.settingsForm.elements;
+    const next = {
+      search: {
+        follow_symlinks: form.follow_symlinks.checked,
+        same_file_system: form.same_file_system.checked,
+        use_default_excludes: form.use_default_excludes.checked,
+        excludes: form.excludes.value.split('\n'),
+        max_results: Number(form.max_results.value),
+        threads: Number(form.threads.value),
+      },
+      ui: { theme: form.theme.value },
+    };
+    try {
+      state.settings = await backend.invoke('save_settings', { settings: next });
+      writeJson(THEME_KEY, state.settings.ui.theme);
+      closeSettings();
+      toast('设置已保存');
+      scheduleSearch(0);
+    } catch (err) {
+      el.settingsError.textContent = String(err);
+      el.settingsError.hidden = false;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -643,6 +966,8 @@
     el.addFolder.onclick = async () => {
       try {
         const dir = await backend.invoke('pick_folder');
+        if (!tauri && dir) toast(`浏览器预览没有系统选择器，模拟添加：${displayDir(dir)}`);
+        else if (dir && state.roots.includes(dir)) toast('该文件夹已在搜索范围内');
         if (dir && !state.roots.includes(dir)) {
           state.roots = [...state.roots, dir];
           saveSettings();
@@ -653,6 +978,47 @@
         toast(String(err));
       }
     };
+    el.favoritesBtn.onclick = () => toggleMenuBelow(el.favoritesBtn, favoriteEntries, { wide: true });
+    el.historyBtn.onclick = () => toggleMenuBelow(el.historyBtn, historyEntries, { wide: true });
+    el.exportBtn.onclick = () =>
+      toggleMenuBelow(el.exportBtn, () => [
+        { head: `导出当前 ${fmtNum(state.view.length)} 项（按当前排序）` },
+        { label: '导出为 CSV（Excel 可打开）', onClick: () => exportResults('csv') },
+        { label: '导出为 JSON', onClick: () => exportResults('json') },
+      ]);
+    el.filterBtn.onclick = () => {
+      state.filterOpen = !state.filterOpen;
+      saveSettings();
+      renderFilters();
+      if (state.filterOpen) el.fExt.focus();
+    };
+    for (const input of [el.fExt, el.fSizeCustom, el.fModifiedCustom, el.fDepth]) {
+      input.addEventListener('input', onFilterInput);
+    }
+    for (const select of [el.fSize, el.fModified]) {
+      select.addEventListener('change', () => {
+        onFilterInput();
+        const custom = select === el.fSize ? el.fSizeCustom : el.fModifiedCustom;
+        if (select.value === 'custom') custom.focus();
+      });
+    }
+    el.fClear.onclick = clearFilters;
+
+    el.settingsBtn.onclick = openSettings;
+    el.settingsClose.onclick = closeSettings;
+    el.settingsCancel.onclick = closeSettings;
+    el.settingsForm.addEventListener('submit', submitSettings);
+    el.settingsForm.elements.theme.addEventListener('change', (e) => applyTheme(e.target.value)); // 预览
+    el.settings.addEventListener('mousedown', (e) => {
+      if (e.target === el.settings) closeSettings();
+    });
+    el.settingsReveal.onclick = () => act('reveal_path', { path: state.settingsPath });
+    el.historyClear.onclick = () => {
+      state.history = [];
+      writeJson(HISTORY_KEY, state.history);
+      el.historySummary.textContent = '已清除';
+    };
+
     el.presetHome.onclick = () => setRoots(state.info.home ? [state.info.home] : []);
     el.presetAll.onclick = () => setRoots(state.info.localRoots);
 
@@ -702,13 +1068,13 @@
 
     // 列表“激活”样式：点了列表或用方向键操作时，选中行显示为强调色。
     document.addEventListener('mousedown', (e) => {
-      if (!el.menu.contains(e.target)) hideMenu();
+      if (!el.menu.contains(e.target) && !(el.menu._owner && el.menu._owner.contains(e.target))) hideMenu();
       el.app.classList.toggle('list-active', !!e.target.closest('.rows'));
     });
 
     document.addEventListener('contextmenu', (e) => {
       // 输入框保留系统菜单（复制、粘贴）；其他地方不显示浏览器默认菜单。
-      if (e.target !== el.query) e.preventDefault();
+      if (!e.target.closest('input, textarea')) e.preventDefault();
     });
 
     document.addEventListener('keydown', onKeyDown);
@@ -718,6 +1084,15 @@
     const mod = modKey(e);
     const key = e.key;
 
+    if (!el.settings.hidden) {
+      if (key === 'Escape') closeSettings();
+      return; // 对话框打开时其他快捷键不生效
+    }
+    if (mod && key === ',') {
+      e.preventDefault();
+      openSettings();
+      return;
+    }
     if (mod && !e.shiftKey && key.toLowerCase() === 'f') {
       e.preventDefault();
       el.query.focus();
@@ -735,6 +1110,9 @@
       return;
     }
     if (!el.menu.hidden) return;
+    // 在筛选面板的输入框里，方向键和回车保持输入框自己的行为。
+    const t = e.target;
+    if (t !== el.query && t.closest && t.closest('input, select, textarea')) return;
 
     const page = Math.max(1, Math.floor(el.viewport.clientHeight / ROW_H) - 1);
     const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page };
@@ -824,11 +1202,11 @@
   }
 
   let toastTimer = 0;
-  function toast(message) {
+  function toast(message, ms = 1800) {
     el.toast.textContent = message;
     el.toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (el.toast.hidden = true), 1800);
+    toastTimer = setTimeout(() => (el.toast.hidden = true), ms);
   }
 
   // ---------------------------------------------------------------------------
@@ -841,6 +1219,16 @@
     } catch (err) {
       toast(String(err));
     }
+    try {
+      const info = await backend.invoke('get_settings');
+      state.settings = info.settings;
+      state.settingsPath = info.path;
+      writeJson(THEME_KEY, info.settings.ui.theme);
+      applyTheme(info.settings.ui.theme);
+      if (info.error) toast(info.error, 6000);
+    } catch (err) {
+      toast(String(err));
+    }
     if (state.roots.length === 0 && state.info.home) state.roots = [state.info.home];
     document.documentElement.dataset.platform = state.info.platform;
     el.banner.hidden = !(isMac() && state.info.fullDiskAccess === false && !saved.bannerDismissed);
@@ -848,6 +1236,7 @@
     bindEvents();
     renderScope();
     renderOptions();
+    renderFilters();
     renderAll();
     el.query.focus();
   }

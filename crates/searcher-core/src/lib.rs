@@ -34,4 +34,4 @@ pub use service::{
     CancelToken, Progress, SearchEvent, SearchHandle, SearchHit, SearchOptions, SearchOutcome, SearchStats,
     SearchWarning, WarningKind, search, search_all,
 };
-pub use syntax::parse_terms;
+pub use syntax::{ParsedQuery, parse_query, parse_terms};

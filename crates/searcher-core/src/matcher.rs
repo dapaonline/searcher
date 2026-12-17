@@ -3,6 +3,7 @@
 //! 过滤顺序按"便宜 → 昂贵"排列：类型 → 名称 / 扩展名 → 大小 / 时间（需要读元数据）。
 //! 排除规则在遍历阶段做子树剪枝，见 [`crate::exclude`]。
 
+use std::borrow::Cow;
 use std::fs::Metadata;
 use std::path::Path;
 
@@ -19,7 +20,6 @@ use crate::text::{fold, has_uppercase, nfc, path_for_matching, regex_has_upperca
 #[derive(Debug)]
 pub struct Matcher {
     terms: Vec<CompiledTerm>,
-    target: MatchTarget,
     kind: KindFilter,
     /// 形如 `.pdf`、`.tar.gz`，已小写。
     extensions: Vec<String>,
@@ -32,6 +32,8 @@ pub struct Matcher {
 #[derive(Debug)]
 struct CompiledTerm {
     negate: bool,
+    /// 这个关键字匹配名称还是完整路径。
+    target: MatchTarget,
     inner: TermMatcher,
 }
 
@@ -47,7 +49,9 @@ impl Matcher {
         let terms = query
             .terms
             .iter()
-            .map(|t| compile_term(t, query.case, query.match_target))
+            .map(|t| {
+                compile_term(t, query.case, if t.path { MatchTarget::FullPath } else { query.match_target })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let needs_fold = terms.iter().any(|t| matches!(t.inner, TermMatcher::Substring { fold: true, .. }));
         let extensions = query
@@ -59,7 +63,6 @@ impl Matcher {
             .collect();
         Ok(Matcher {
             terms,
-            target: query.match_target,
             kind: query.kind,
             extensions,
             size: query.size,
@@ -80,20 +83,19 @@ impl Matcher {
     /// 只用名称（和路径字符串）判断，不访问文件系统。
     pub fn matches_name(&self, name: &str, path: &Path) -> bool {
         if !self.terms.is_empty() {
-            let raw = match self.target {
-                MatchTarget::Name => std::borrow::Cow::Borrowed(name),
-                MatchTarget::FullPath => path_for_matching(path),
-            };
-            let text = nfc(&raw);
-            let folded = if self.needs_fold { Some(fold(&text)) } else { None };
+            // 名称和路径的匹配文本都按需计算，且只算一次。
+            let mut texts: [Option<Prepared<'_>>; 2] = [None, None];
             for term in &self.terms {
+                let slot = &mut texts[(term.target == MatchTarget::FullPath) as usize];
+                let Prepared { text, folded } =
+                    slot.get_or_insert_with(|| Prepared::new(term.target, name, path, self.needs_fold));
                 let hit = match &term.inner {
                     TermMatcher::Substring { finder, fold } => {
-                        let hay = if *fold { folded.as_deref().unwrap_or(&text) } else { &text };
+                        let hay: &str = if *fold { folded.as_deref().unwrap_or(text) } else { text };
                         finder.find(hay.as_bytes()).is_some()
                     }
-                    TermMatcher::Glob(g) => g.is_match(&*text),
-                    TermMatcher::Regex(r) => r.is_match(&text),
+                    TermMatcher::Glob(g) => g.is_match(&**text),
+                    TermMatcher::Regex(r) => r.is_match(text),
                 };
                 if hit == term.negate {
                     return false;
@@ -128,6 +130,35 @@ impl Matcher {
             }
         }
         true
+    }
+}
+
+/// 用于匹配的文本：NFC 规范化后的名称或路径，以及（需要时）小写折叠后的版本。
+/// 纯 ASCII 且无需改动时不分配内存。
+struct Prepared<'a> {
+    text: Cow<'a, str>,
+    /// 为 `None` 时表示不需要折叠，或折叠结果与 `text` 相同。
+    folded: Option<String>,
+}
+
+impl<'a> Prepared<'a> {
+    fn new(target: MatchTarget, name: &'a str, path: &'a Path, needs_fold: bool) -> Self {
+        let text = match target {
+            MatchTarget::Name => nfc(name),
+            MatchTarget::FullPath => match path_for_matching(path) {
+                Cow::Borrowed(p) => nfc(p),
+                Cow::Owned(p) => Cow::Owned(nfc(&p).into_owned()),
+            },
+        };
+        let folded = if needs_fold {
+            match fold(&text) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(f) => Some(f),
+            }
+        } else {
+            None
+        };
+        Prepared { text, folded }
     }
 }
 
@@ -171,7 +202,7 @@ fn compile_term(term: &Term, case: CaseMode, target: MatchTarget) -> Result<Comp
             TermMatcher::Regex(re)
         }
     };
-    Ok(CompiledTerm { negate: term.negate, inner })
+    Ok(CompiledTerm { negate: term.negate, target, inner })
 }
 
 /// 用于匹配完整路径的通配符：统一分隔符为 `/`；相对写法（如 `src/*.rs`）
@@ -256,6 +287,19 @@ mod tests {
         let matcher = Matcher::new(&q).unwrap();
         assert!(matcher.matches_name("main.rs", Path::new("/p/src/main.rs")));
         assert!(!matcher.matches_name("x.rs", Path::new("/p/src/sub/x.rs")));
+    }
+
+    #[test]
+    fn path_terms_match_full_path_while_others_match_name() {
+        let matcher = m(vec![Term::substring("report"), Term::glob("src/*").on_path()]);
+        assert!(matcher.matches_name("report.rs", Path::new("/p/src/report.rs")));
+        assert!(!matcher.matches_name("report.rs", Path::new("/p/lib/report.rs")));
+        // "src" 出现在路径里但不在名称里：名称关键字不会去匹配路径。
+        let matcher = m(vec![Term::substring("src")]);
+        assert!(!matcher.matches_name("report.rs", Path::new("/p/src/report.rs")));
+        let matcher = m(vec![Term::substring("src").on_path().negated()]);
+        assert!(!matcher.matches_name("a", Path::new("/p/src/a")));
+        assert!(matcher.matches_name("a", Path::new("/p/lib/a")));
     }
 
     #[test]

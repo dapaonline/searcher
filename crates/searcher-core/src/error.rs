@@ -40,4 +40,8 @@ pub enum ParseError {
     Duration(String),
     #[error("无法解析时间 `{0}`（示例：7d、2026-01-01、2026-01-01 08:30）")]
     Time(String),
+    #[error("无法识别类型 `{0}`（可用：file、dir、link）")]
+    Kind(String),
+    #[error("筛选条件 `{0}` 不能取反")]
+    NegatedFilter(String),
 }

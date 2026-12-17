@@ -15,6 +15,9 @@ pub struct Term {
     pub kind: TermKind,
     /// 为 true 时表示"名称不能匹配这个关键字"。
     pub negate: bool,
+    /// 为 true 时这个关键字总是匹配完整路径（查询语法 `path:`），不受
+    /// [`SearchQuery::match_target`] 影响。
+    pub path: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,7 +33,7 @@ pub enum TermKind {
 
 impl Term {
     pub fn new(pattern: impl Into<String>, kind: TermKind) -> Self {
-        Term { pattern: pattern.into(), kind, negate: false }
+        Term { pattern: pattern.into(), kind, negate: false, path: false }
     }
     pub fn substring(pattern: impl Into<String>) -> Self {
         Self::new(pattern, TermKind::Substring)
@@ -43,6 +46,11 @@ impl Term {
     }
     pub fn negated(mut self) -> Self {
         self.negate = true;
+        self
+    }
+    /// 改为匹配完整路径。
+    pub fn on_path(mut self) -> Self {
+        self.path = true;
         self
     }
 }

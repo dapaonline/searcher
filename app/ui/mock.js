@@ -51,6 +51,38 @@
     }
   }
 
+  // 简化版的筛选语法（只用于预览）：ext:、type:、size:（>/< 数字+K/M/G）、modified:（>/< 天数 d）。
+  // 其他筛选写法（in:、path:、日期区间等）在预览里忽略。
+  const SIZE_UNITS = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
+  function sizeFilter(v) {
+    const m = /^([<>]?)=?\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?$/i.exec(v.trim());
+    if (!m) throw `无法解析大小 \`${v}\`（预览只支持 >10MB、<1KB 这类写法）`;
+    const n = Number(m[2]) * SIZE_UNITS[m[3].toLowerCase()];
+    return (e) => e.kind === 'file' && (m[1] === '<' ? e.size < n : m[1] === '>' ? e.size > n : e.size === n);
+  }
+  function timeFilter(v) {
+    const m = /^([<>]?)\s*(\d+)\s*([dwy])$/i.exec(v.trim());
+    if (!m) throw `无法解析时间 \`${v}\`（预览只支持 <7d、>1y 这类写法）`;
+    const ms = Number(m[2]) * { d: 1, w: 7, y: 365 }[m[3].toLowerCase()] * 86400_000;
+    return (e) => (m[1] === '>' ? Date.now() - e.modified > ms : Date.now() - e.modified <= ms);
+  }
+  const extFilter = (v) => {
+    const list = v.split(/[,，;\s]+/).map((x) => x.replace(/^\./, '').toLowerCase()).filter(Boolean);
+    return list.length ? (e) => list.some((x) => e.name.toLowerCase().endsWith(`.${x}`)) : null;
+  };
+
+  /** 拆出筛选条件，返回 { text: 剩下的关键字, filters: { ext, type, size, modified } }。 */
+  function splitFilters(text) {
+    const filters = {};
+    const rest = [];
+    for (const t of text.trim().split(/\s+/).filter(Boolean)) {
+      const m = /^(type|ext|size|modified|mtime|in|path|re):(.*)$/i.exec(t);
+      if (!m) rest.push(t);
+      else if (m[2]) filters[m[1].toLowerCase().replace('mtime', 'modified')] = m[2];
+    }
+    return { text: rest.join(' '), filters };
+  }
+
   function terms(text, regex, caseSensitive) {
     if (regex) {
       try {
@@ -82,7 +114,16 @@
 
   function startSearch({ request, searchId, onEvent }) {
     cancel();
-    const matchers = terms(request.text, request.regex, request.caseSensitive);
+    const parsed = request.regex ? { text: request.text, filters: {} } : splitFilters(request.text);
+    const f = parsed.filters;
+    const matchers = terms(parsed.text, request.regex, request.caseSensitive);
+    const kind = { file: 'file', f: 'file', dir: 'dir', d: 'dir', 文件: 'file', 文件夹: 'dir' }[f.type] || request.kind;
+    const checks = [
+      extFilter(f.ext ?? request.extensions ?? ''),
+      (f.size ?? request.size) ? sizeFilter(f.size ?? request.size) : null,
+      (f.modified ?? request.modified) ? timeFilter(f.modified ?? request.modified) : null,
+      request.maxDepth ? (e) => e.path.split(sep).length - home.split(sep).length <= request.maxDepth : null,
+    ].filter(Boolean);
     const started = performance.now();
     const job = { cancelled: false, timer: 0 };
     current = job;
@@ -95,8 +136,8 @@
       const end = Math.min(entries.length, i + 4000);
       for (; i < end; i++) {
         const e = entries[i];
-        if (request.kind !== 'any' && e.kind !== request.kind) continue;
-        if (matchers.every((m) => m(e.name))) batch.push(e);
+        if (kind !== 'any' && e.kind !== kind) continue;
+        if (matchers.every((m) => m(e.name)) && checks.every((c) => c(e))) batch.push(e);
       }
       hits += batch.length;
       if (batch.length) onEvent.onmessage({ type: 'hits', searchId, hits: batch });
@@ -122,6 +163,19 @@
     }
   }
 
+  const SETTINGS_KEY = 'searcher.mock.config';
+  const defaultSettings = () => ({
+    search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0 },
+    ui: { theme: 'system' },
+  });
+  const loadMockSettings = () => {
+    try {
+      return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || defaultSettings();
+    } catch {
+      return defaultSettings();
+    }
+  };
+
   const commands = {
     app_info: () => ({ platform, home, localRoots: platform === 'windows' ? ['C:\\', 'D:\\'] : ['/'], fullDiskAccess: params.get('fda') === '1', version: 'mock' }),
     start_search: (args) => startSearch(args),
@@ -131,6 +185,23 @@
     copy_text: ({ text }) => console.log('[mock] 复制', text),
     pick_folder: () => `${home}${sep}Documents`,
     open_privacy_settings: () => console.log('[mock] 打开隐私设置'),
+    get_settings: () => ({
+      settings: loadMockSettings(),
+      path: platform === 'windows' ? `${home}\\AppData\\Roaming\\com.dapaonline.searcher\\config.toml` : `${home}/Library/Application Support/com.dapaonline.searcher/config.toml`,
+      error: null,
+    }),
+    save_settings: ({ settings }) => {
+      const s = settings.search;
+      if (!(s.max_results >= 100 && s.max_results <= 1000000)) throw '最多结果数应在 100 到 1000000 之间';
+      if (!(s.threads >= 0 && s.threads <= 256)) throw '线程数应在 0 到 256 之间（0 表示自动）';
+      s.excludes = s.excludes.map((e) => e.trim()).filter(Boolean);
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      return settings;
+    },
+    export_results: ({ format, rows }) => {
+      console.log(`[mock] 导出 ${rows.length} 项为 ${format}`, rows.slice(0, 3));
+      return `${home}${sep}Downloads${sep}searcher-mock.${format}`;
+    },
   };
 
   window.SearcherMock = {

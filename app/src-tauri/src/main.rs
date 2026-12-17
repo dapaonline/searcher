@@ -7,23 +7,25 @@
 // 发布版在 Windows 上不弹出控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export;
+mod settings;
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use searcher_core::{
-    CancelToken, CaseMode, KindFilter, SearchEvent, SearchHit, SearchOptions, SearchQuery, WarningKind,
-    parse_terms, platform,
+    CancelToken, CaseMode, KindFilter, SearchEvent, SearchHit, SearchOptions, SearchQuery, SizeRange,
+    TimeRange, WarningKind, parse_query, platform,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-/// 界面里最多保留的结果数，超过后停止搜索并提示缩小范围。
-const MAX_RESULTS: usize = 100_000;
+use crate::settings::Settings;
 
 #[derive(Default)]
 struct AppState {
@@ -41,6 +43,20 @@ impl AppState {
     }
 }
 
+/// 设置及配置文件位置。
+struct SettingsState {
+    path: PathBuf,
+    current: Mutex<Settings>,
+    /// 启动时读取配置文件遇到的问题（显示给用户一次）。
+    load_error: Option<String>,
+}
+
+impl SettingsState {
+    fn get(&self) -> Settings {
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchRequest {
@@ -51,6 +67,15 @@ struct SearchRequest {
     case_sensitive: bool,
     regex: bool,
     include_hidden: bool,
+    /// 筛选面板：扩展名（逗号分隔）、大小、修改时间（与查询语法 `size:` / `modified:` 写法相同）。
+    #[serde(default)]
+    extensions: String,
+    #[serde(default)]
+    size: String,
+    #[serde(default)]
+    modified: String,
+    #[serde(default)]
+    max_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,9 +139,11 @@ impl From<SearchHit> for UiHit {
     }
 }
 
-fn build_query(req: &SearchRequest) -> SearchQuery {
+/// 把界面请求转换成查询。顺序：设置 → 界面控件（类型、筛选面板）→ 搜索框里的筛选条件
+/// （写了的覆盖前面的同类条件）。
+fn build_query(req: &SearchRequest, settings: &Settings) -> Result<SearchQuery, String> {
     let mut q = SearchQuery::new(req.roots.iter().map(PathBuf::from));
-    q.terms = parse_terms(&req.text, req.regex);
+    settings.apply_to(&mut q);
     q.case = if req.case_sensitive { CaseMode::Sensitive } else { CaseMode::Smart };
     q.kind = match req.kind.as_str() {
         "file" => KindFilter::File,
@@ -125,21 +152,37 @@ fn build_query(req: &SearchRequest) -> SearchQuery {
     };
     q.include_hidden = req.include_hidden;
     q.with_metadata = true;
-    q.limit = Some(MAX_RESULTS);
-    q
+    q.max_depth = req.max_depth;
+    q.extensions = req
+        .extensions
+        .split([',', '，', ';', ' '])
+        .map(|e| e.trim().trim_start_matches('.'))
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !req.size.trim().is_empty() {
+        q.size = Some(SizeRange::parse(&req.size).map_err(|e| format!("筛选面板：{e}"))?);
+    }
+    if !req.modified.trim().is_empty() {
+        q.modified = Some(TimeRange::parse(&req.modified).map_err(|e| format!("筛选面板：{e}"))?);
+    }
+    parse_query(&req.text, req.regex).map_err(|e| e.to_string())?.apply_to(&mut q);
+    Ok(q)
 }
 
 /// 开始一次搜索；会先取消正在进行的搜索。查询有误时返回错误文本。
 #[tauri::command]
 fn start_search(
     state: State<'_, AppState>,
+    settings: State<'_, SettingsState>,
     request: SearchRequest,
     search_id: u64,
     on_event: Channel<UiEvent>,
 ) -> Result<(), String> {
     state.replace(None);
     let options = SearchOptions { batch_size: 1000, ..Default::default() };
-    let handle = searcher_core::search(build_query(&request), options).map_err(|e| e.to_string())?;
+    let query = build_query(&request, &settings.get())?;
+    let handle = searcher_core::search(query, options).map_err(|e| e.to_string())?;
     state.replace(Some(handle.cancel_token()));
 
     std::thread::spawn(move || {
@@ -203,8 +246,11 @@ fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
 
 /// 弹出系统的"选择文件夹"对话框。
 #[tauri::command]
-async fn pick_folder(app: AppHandle) -> Option<String> {
-    let picked = app.dialog().file().set_title("选择搜索目录").blocking_pick_folder()?;
+async fn pick_folder(window: WebviewWindow) -> Option<String> {
+    // 明确挂到发起调用的窗口上。不指定时 rfd 会自己猜 mainWindow / 第一个窗口，
+    // 而 tao 还有几个隐藏的辅助窗口，猜错时选择器挂在看不见的窗口上。
+    let picked =
+        window.dialog().file().set_parent(&window).set_title("选择搜索目录").blocking_pick_folder()?;
     picked.into_path().ok().map(|p| p.to_string_lossy().into_owned())
 }
 
@@ -239,6 +285,63 @@ fn app_info() -> AppInfo {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsInfo {
+    settings: Settings,
+    /// 配置文件路径。
+    path: String,
+    /// 启动时读取配置文件遇到的问题。
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, SettingsState>) -> SettingsInfo {
+    SettingsInfo {
+        settings: state.get(),
+        path: state.path.to_string_lossy().into_owned(),
+        error: state.load_error.clone(),
+    }
+}
+
+/// 检查并保存设置，返回规范化后的设置。之后开始的搜索立即使用新设置。
+#[tauri::command]
+fn save_settings(state: State<'_, SettingsState>, settings: Settings) -> Result<Settings, String> {
+    let settings = settings.normalized()?;
+    settings::save(&state.path, &settings)?;
+    *state.current.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    Ok(settings)
+}
+
+/// 弹出"保存"对话框并导出结果。用户取消时返回 `None`，否则返回保存的路径。
+#[tauri::command]
+async fn export_results(
+    window: WebviewWindow,
+    format: String,
+    rows: Vec<export::ExportRow>,
+) -> Result<Option<String>, String> {
+    let format = export::Format::parse(&format).ok_or("不支持的导出格式")?;
+    let ext = format.extension();
+    let stamp = searcher_core::format_local_time(std::time::SystemTime::now())
+        .unwrap_or_default()
+        .replace(['-', ':'], "")
+        .replace(' ', "-");
+    let Some(picked) = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出搜索结果")
+        .set_file_name(format!("searcher-{stamp}.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, export::render(&rows, format)).map_err(|e| format!("无法写入文件：{e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 #[tauri::command]
 fn open_privacy_settings(app: AppHandle) -> Result<(), String> {
     let url = platform::privacy_settings_url().ok_or("当前系统没有这个设置页面")?;
@@ -251,6 +354,13 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            let path = dir.join(settings::FILE_NAME);
+            let (current, load_error) = settings::load(&path);
+            app.manage(SettingsState { path, current: Mutex::new(current), load_error });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             start_search,
             cancel_search,
@@ -260,6 +370,9 @@ fn main() {
             pick_folder,
             app_info,
             open_privacy_settings,
+            get_settings,
+            save_settings,
+            export_results,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Searcher 失败");
@@ -277,17 +390,48 @@ mod tests {
             case_sensitive: false,
             regex: false,
             include_hidden: false,
+            extensions: String::new(),
+            size: String::new(),
+            modified: String::new(),
+            max_depth: None,
         }
     }
 
     #[test]
     fn builds_query_from_request() {
-        let q = build_query(&request("报告 -草稿 *.pdf"));
+        let q = build_query(&request("报告 -草稿 *.pdf"), &Settings::default()).unwrap();
         assert_eq!(q.terms.len(), 3);
         assert_eq!(q.kind, KindFilter::File);
         assert_eq!(q.case, CaseMode::Smart);
         assert!(q.with_metadata);
-        assert_eq!(q.limit, Some(MAX_RESULTS));
+        assert_eq!(q.limit, Some(100_000));
+        assert!(q.use_default_excludes);
+    }
+
+    #[test]
+    fn panel_filters_settings_and_box_syntax_combine() {
+        let mut settings = Settings::default();
+        settings.search.excludes = vec!["node_modules".into()];
+        settings.search.max_results = 500;
+        settings.search.follow_symlinks = true;
+        let mut req = request("x type:dir ext:md");
+        req.extensions = "pdf, .docx".into();
+        req.size = ">1K".into();
+        req.max_depth = Some(3);
+        let q = build_query(&req, &settings).unwrap();
+        assert_eq!(q.kind, KindFilter::Dir, "搜索框里的 type: 覆盖类型按钮");
+        assert_eq!(q.extensions, ["md"], "搜索框里的 ext: 覆盖筛选面板");
+        assert_eq!(q.size, Some(SizeRange::parse(">1K").unwrap()));
+        assert_eq!(q.max_depth, Some(3));
+        assert_eq!(q.excludes, ["node_modules"]);
+        assert_eq!(q.limit, Some(500));
+        assert!(q.follow_symlinks);
+
+        req.text = "size:abc".into();
+        assert!(build_query(&req, &settings).unwrap_err().contains("abc"));
+        req.text.clear();
+        req.modified = "昨天".into();
+        assert!(build_query(&req, &settings).unwrap_err().starts_with("筛选面板"));
     }
 
     #[test]
