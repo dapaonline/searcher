@@ -1,0 +1,46 @@
+name: Release
+
+# 打 v* 标签或手动触发时，在两个平台上打安装包，作为构建产物上传（未签名）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    name: bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            files: |
+              target/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            files: |
+              target/release/bundle/nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: test
+        run: cargo test --all
+      - name: bundle
+        run: cargo tauri build
+        working-directory: app/src-tauri
+      - name: build cli
+        run: cargo build --release -p searcher-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: searcher-${{ matrix.os }}
+          path: |
+            ${{ matrix.files }}
+            target/release/searcher
+            target/release/searcher.exe
+          if-no-files-found: warn

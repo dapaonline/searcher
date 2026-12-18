@@ -499,6 +499,15 @@ theme = "system"               # system | light | dark
 
 > 如果只是自用，可以先不签名：macOS 上右键"打开"即可运行，Windows 上在 SmartScreen 中选择"仍要运行"。
 
+**M5 实现说明**（按"自用"范围完成，签名、公证、自动更新留待公开发布时再做）：
+
+- 打包：`cargo tauri build`（在 `app/src-tauri` 下执行；本机需先 `cargo install tauri-cli --version "^2" --locked`）。macOS 产出 `.app` 和 `.dmg`，Windows 产出 NSIS 安装包（按当前用户安装，不需要管理员权限，界面中文）。没有打 `.msi`。
+- 版本号只在根 `Cargo.toml` 的 `workspace.package.version` 里维护，`tauri.conf.json` 不再单独写版本，命令行 `--version` 与安装包版本一致。当前为 1.1.0（M3 = 1.0，M4 = 1.1）。
+- macOS 用 ad-hoc 签名（`signingIdentity: "-"`）：自己编译、自己安装时不会被 Gatekeeper 拦截；从网上下载的 dmg 仍会提示"无法验证开发者"，需右键"打开"或在"隐私与安全性"里放行。
+- **与设计的差异**：macOS 只打本机架构（Apple Silicon 上为 arm64），没有打 Universal 二进制；需要时用 `rustup target add x86_64-apple-darwin` 后加 `--target universal-apple-darwin`。dmg 打包时设置 `CI=true`，跳过用 Finder 排列窗口图标的那一步（那一步要求"自动化"权限，在无人值守时会超时失败），因此 dmg 窗口里是默认排列。
+- 发布流程：`.github/workflows/release.yml`，打 `v*` 标签或手动触发时在 macOS、Windows 上测试并打包，安装包和命令行程序作为构建产物上传。仓库目前没有推送到 GitHub，这个流程还没实际跑过。
+- 安装后首次索引或搜索"桌面""文稿""下载"时，macOS 会逐个弹出访问授权；给 Searcher"完全磁盘访问权限"可以一次解决（界面顶部的提示里有入口）。
+
 ---
 
 ## 12. 目录结构
@@ -538,7 +547,7 @@ searcher/
 | M2 | GUI 基础版：搜索框、流式结果列表、取消、打开 / 定位、权限提示 | 2 周 | 可用的 GUI 版本（已完成基础版，待两平台实机验证） |
 | M3 | 增强筛选：F9–F15，查询语法、设置页 | 1–2 周 | 功能完整的 v1.0（已完成：搜索框筛选语法、筛选面板、CSV / JSON 导出、设置文件与设置页、主题、搜索历史、收藏文件夹；待两平台实机验证） |
 | M4 | 索引即时搜索：F16，快照持久化、文件监听 | 2–3 周 | v1.1（已完成：内存索引、文件监听增量更新、快照、设置页索引管理与状态；待 Windows 实机验证） |
-| M5 | 打包发布：签名、公证、安装包、自动更新 | 1 周 | 正式安装包 |
+| M5 | 打包发布：签名、公证、安装包、自动更新 | 1 周 | 正式安装包（已完成自用范围：dmg / NSIS 安装包、ad-hoc 签名、发布流程；签名、公证、自动更新待公开发布时再做） |
 | 可选 | 内容搜索、拼音匹配、全局快捷键、托盘 | — | — |
 
 ---

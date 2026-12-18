@@ -2,7 +2,7 @@
 
 跨平台（Windows / macOS）的文件、文件夹查找工具。设计说明见 [DESIGN.md](DESIGN.md)。
 
-当前进度：M4，核心引擎、命令行版本、图形界面（含筛选、导出、设置、历史与收藏）和索引即时搜索已完成。
+当前进度：M5（自用范围），版本 1.1.0。核心引擎、命令行版本、图形界面（含筛选、导出、设置、历史与收藏）、索引即时搜索和安装包已完成。
 
 ## 构建
 
@@ -12,6 +12,27 @@
 cargo build --release -p searcher-cli   # 命令行：target/release/searcher
 cargo run -p searcher-app               # 启动图形界面（调试版）
 ```
+
+### 打包安装包
+
+需要 Tauri 命令行工具（只装一次）：
+
+```bash
+cargo install tauri-cli --version "^2" --locked
+```
+
+然后在 `app/src-tauri` 下打包：
+
+```bash
+cd app/src-tauri && CI=true cargo tauri build
+```
+
+- macOS：`target/release/bundle/dmg/Searcher_<版本>_aarch64.dmg`，打开后把 Searcher 拖进“应用程序”即可。`CI=true` 用来跳过用 Finder 排列 dmg 窗口的步骤（那一步需要“自动化”权限，否则会超时失败）。
+- Windows：`target\release\bundle\nsis\Searcher_<版本>_x64-setup.exe`，按当前用户安装，不需要管理员权限。
+- 安装包没有正式签名：macOS 上自己打包自己装不会被拦；从别处拷来的 dmg 首次需右键“打开”。Windows 上 SmartScreen 提示时选“更多信息 → 仍要运行”。
+- 首次索引或搜索“桌面”“文稿”“下载”时，macOS 会逐个询问是否允许访问；也可以在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”里一次性打开。
+- 命令行版本可以装到 `~/.cargo/bin`：`cargo install --path crates/searcher-cli`。
+- 版本号只在根目录 `Cargo.toml` 里改。推送 `v*` 标签（或手动触发）时，GitHub Actions 的 Release 流程会在两个平台上打包并上传构建产物。
 
 ## 图形界面
 
