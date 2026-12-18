@@ -18,6 +18,35 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     imp::same_path(a, b)
 }
 
+/// 判断同一目录下的两个名称是否指同一个条目（Windows 上不区分大小写）。
+pub fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b) || (!a.is_ascii() && a.to_lowercase() == b.to_lowercase())
+    } else {
+        a == b
+    }
+}
+
+/// 是否为隐藏条目，规则与遍历库 `ignore` 一致：名称以 `.` 开头；Windows 上
+/// 带"隐藏"属性的也算。
+pub fn is_hidden(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_HIDDEN`
+        const HIDDEN: u32 = 0x2;
+        if metadata.is_some_and(|md| md.file_attributes() & HIDDEN != 0) {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = metadata;
+    false
+}
+
 /// 用户主目录（macOS / Linux 取 `HOME`，Windows 取 `USERPROFILE`）。
 pub fn home_dir() -> Option<PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

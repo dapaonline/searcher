@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::QueryError;
+use crate::index::{Index, IndexManager, Route};
 use crate::query::{EntryKind, SearchQuery};
 use crate::scanner::{self, Counters, Plan, ScanMsg};
 
@@ -64,6 +65,10 @@ pub struct SearchStats {
     pub cancelled: bool,
     /// 达到结果上限后提前停止。
     pub truncated: bool,
+    /// 有多少个搜索目录是查索引完成的。
+    pub indexed_roots: usize,
+    /// 有多少个搜索目录被索引覆盖、但索引还没建好，这次改为实时遍历。
+    pub pending_roots: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,8 +173,48 @@ pub struct SearchOutcome {
 
 /// 启动一次搜索。查询有误（如正则写错、目录不存在）时立即返回错误。
 pub fn search(query: SearchQuery, options: SearchOptions) -> Result<SearchHandle, QueryError> {
-    let plan = Arc::new(Plan::new(query)?);
+    search_impl(query, options, None)
+}
+
+/// 与 [`search`] 相同，但被 `indexes` 中就绪索引覆盖的搜索目录直接查索引，
+/// 其余目录照常实时遍历。两者的结果语义相同。
+pub fn search_with_index(
+    query: SearchQuery,
+    options: SearchOptions,
+    indexes: &IndexManager,
+) -> Result<SearchHandle, QueryError> {
+    search_impl(query, options, Some(indexes))
+}
+
+fn search_impl(
+    query: SearchQuery,
+    options: SearchOptions,
+    indexes: Option<&IndexManager>,
+) -> Result<SearchHandle, QueryError> {
+    let mut plan = Plan::new(query.clone())?;
     let roots = plan.roots.clone();
+
+    // 分流：哪些目录走索引，哪些实时遍历。
+    let mut indexed: Vec<(PathBuf, Arc<Index>)> = Vec::new();
+    let mut live: Vec<PathBuf> = Vec::new();
+    let mut pending = 0;
+    for root in &roots {
+        match indexes.and_then(|m| m.covering(root)) {
+            Some(index) => match index.route(root, &query) {
+                Route::Indexed => indexed.push((root.clone(), index)),
+                Route::Pending => {
+                    pending += 1;
+                    live.push(root.clone());
+                }
+                Route::Live => live.push(root.clone()),
+            },
+            None => live.push(root.clone()),
+        }
+    }
+    plan.roots = live;
+    let plan = Arc::new(plan);
+    let routing = Routing { indexed: indexed.len(), pending };
+
     let cancel = CancelToken::new();
     let counters = Arc::new(Counters::default());
     let (scan_tx, scan_rx) = mpsc::sync_channel(4096);
@@ -181,17 +226,34 @@ pub fn search(query: SearchQuery, options: SearchOptions) -> Result<SearchHandle
         let counters = Arc::clone(&counters);
         thread::Builder::new()
             .name("searcher-scan".into())
-            .spawn(move || scanner::run(plan, cancel, counters, scan_tx))
+            .spawn(move || {
+                // 索引很快，先查索引，结果先到。
+                for (root, index) in &indexed {
+                    if cancel.is_cancelled() || counters.truncated.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    index.search(root, &plan, &cancel, &counters, &scan_tx);
+                }
+                if !plan.roots.is_empty() && !counters.truncated.load(Ordering::Relaxed) {
+                    scanner::run(plan, cancel, counters, scan_tx);
+                }
+            })
             .expect("无法创建扫描线程");
     }
     {
         let cancel = cancel.clone();
         thread::Builder::new()
             .name("searcher-aggregate".into())
-            .spawn(move || aggregate(scan_rx, event_tx, cancel, counters, options, start))
+            .spawn(move || aggregate(scan_rx, event_tx, cancel, counters, options, start, routing))
             .expect("无法创建聚合线程");
     }
     Ok(SearchHandle { events: event_rx, cancel, roots })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Routing {
+    indexed: usize,
+    pending: usize,
 }
 
 /// 阻塞式搜索，返回全部结果。适合测试和脚本。
@@ -207,6 +269,7 @@ fn aggregate(
     counters: Arc<Counters>,
     options: SearchOptions,
     start: Instant,
+    routing: Routing,
 ) {
     let batch_size = options.batch_size.max(1);
     let mut batch: Vec<SearchHit> = Vec::new();
@@ -260,6 +323,8 @@ fn aggregate(
         elapsed: start.elapsed(),
         cancelled: cancel.is_cancelled() && consumer_alive,
         truncated: counters.truncated.load(Ordering::Relaxed),
+        indexed_roots: routing.indexed,
+        pending_roots: routing.pending,
     };
     send(SearchEvent::Done(stats), &mut consumer_alive);
 }

@@ -125,6 +125,9 @@
       request.maxDepth ? (e) => e.path.split(sep).length - home.split(sep).length <= request.maxDepth : null,
     ].filter(Boolean);
     const started = performance.now();
+    // 模拟索引：所有搜索目录都被就绪的索引覆盖时一次出全部结果。
+    const indexed = indexCovers(request.roots);
+    const chunk = indexed ? entries.length : 4000;
     const job = { cancelled: false, timer: 0 };
     current = job;
     let i = 0;
@@ -133,7 +136,7 @@
     const step = () => {
       if (job.cancelled) return finish(true);
       const batch = [];
-      const end = Math.min(entries.length, i + 4000);
+      const end = Math.min(entries.length, i + chunk);
       for (; i < end; i++) {
         const e = entries[i];
         if (kind !== 'any' && e.kind !== kind) continue;
@@ -142,7 +145,7 @@
       hits += batch.length;
       if (batch.length) onEvent.onmessage({ type: 'hits', searchId, hits: batch });
       onEvent.onmessage({ type: 'progress', searchId, entries: i, dirs: Math.floor(i / 8), hits, elapsedMs: performance.now() - started });
-      if (i === 4000 && platform === 'macos') {
+      if (i >= 4000 && warnings === 0 && platform === 'macos') {
         for (const d of ['Library/Mail', 'Library/Safari', 'Library/Messages']) {
           warnings++;
           onEvent.onmessage({ type: 'warning', searchId, path: `${home}/${d}`, message: '没有访问权限（Operation not permitted (os error 1)）', permission: true });
@@ -152,7 +155,12 @@
       job.timer = setTimeout(step, 25);
     };
     const finish = (cancelled) => {
-      onEvent.onmessage({ type: 'done', searchId, hits, entries: i, warnings, elapsedMs: performance.now() - started, cancelled, truncated: false });
+      const roots = request.roots.length;
+      onEvent.onmessage({
+        type: 'done', searchId, hits, entries: i, warnings, elapsedMs: performance.now() - started, cancelled, truncated: false,
+        indexedRoots: indexed ? roots : 0,
+        pendingRoots: !indexed && mockIndex.enabled && mockIndex.phase !== 'ready' ? roots : 0,
+      });
     };
     job.timer = setTimeout(step, 10);
   }
@@ -166,15 +174,43 @@
   const SETTINGS_KEY = 'searcher.mock.config';
   const defaultSettings = () => ({
     search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0 },
+    index: { enabled: false, roots: [] },
     ui: { theme: 'system' },
   });
   const loadMockSettings = () => {
     try {
-      return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || defaultSettings();
+      return { ...defaultSettings(), ...JSON.parse(localStorage.getItem(SETTINGS_KEY)) };
     } catch {
       return defaultSettings();
     }
   };
+
+  // 模拟的索引状态：保存设置后"建立"约 3 秒。
+  const mockIndex = { enabled: false, roots: [], phase: 'ready', started: 0, updated: Date.now() };
+  const expand = (r) => (r === '~' ? home : r.startsWith('~/') ? home + r.slice(1) : r);
+  {
+    // 预览页刷新后沿用上次的索引设置，并视为已就绪。
+    const saved = loadMockSettings();
+    mockIndex.enabled = saved.index.enabled;
+    mockIndex.roots = saved.index.roots.map(expand);
+  }
+  function configureIndex(settings) {
+    mockIndex.enabled = settings.index.enabled;
+    mockIndex.roots = settings.index.roots.map(expand);
+    mockIndex.phase = 'building';
+    mockIndex.started = Date.now();
+  }
+  function tickIndex() {
+    if (mockIndex.phase !== 'ready' && Date.now() - mockIndex.started > 3000) {
+      mockIndex.phase = 'ready';
+      mockIndex.updated = Date.now();
+    }
+  }
+  function indexCovers(roots) {
+    tickIndex();
+    return mockIndex.enabled && mockIndex.phase === 'ready' && roots.length > 0 &&
+      roots.every((r) => mockIndex.roots.some((ir) => r === ir || r.startsWith(ir + sep)));
+  }
 
   const commands = {
     app_info: () => ({ platform, home, localRoots: platform === 'windows' ? ['C:\\', 'D:\\'] : ['/'], fullDiskAccess: params.get('fda') === '1', version: 'mock' }),
@@ -195,8 +231,24 @@
       if (!(s.max_results >= 100 && s.max_results <= 1000000)) throw '最多结果数应在 100 到 1000000 之间';
       if (!(s.threads >= 0 && s.threads <= 256)) throw '线程数应在 0 到 256 之间（0 表示自动）';
       s.excludes = s.excludes.map((e) => e.trim()).filter(Boolean);
+      settings.index.roots = [...new Set(settings.index.roots.map((r) => r.trim()).filter(Boolean))];
+      if (settings.index.enabled && settings.index.roots.length === 0) throw '启用索引时至少需要一个文件夹';
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      configureIndex(settings);
       return settings;
+    },
+    index_status: () => {
+      tickIndex();
+      if (!mockIndex.enabled) return [];
+      const elapsed = Date.now() - mockIndex.started;
+      return mockIndex.roots.map((root) => ({
+        root, phase: mockIndex.phase, entries: mockIndex.phase === 'ready' ? entries.length : 0,
+        scanned: Math.min(entries.length, Math.floor(elapsed * 15)), updated: mockIndex.updated, unreadable: platform === 'macos' ? 3 : 0, error: null, watchError: null,
+      }));
+    },
+    rebuild_index: () => {
+      mockIndex.phase = 'verifying';
+      mockIndex.started = Date.now();
     },
     export_results: ({ format, rows }) => {
       console.log(`[mock] 导出 ${rows.length} 项为 ${format}`, rows.slice(0, 3));

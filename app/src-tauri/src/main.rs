@@ -12,15 +12,15 @@ mod settings;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use searcher_core::{
-    CancelToken, CaseMode, KindFilter, SearchEvent, SearchHit, SearchOptions, SearchQuery, SizeRange,
-    TimeRange, WarningKind, parse_query, platform,
+    CancelToken, CaseMode, IndexManager, KindFilter, SearchEvent, SearchHit, SearchOptions, SearchQuery,
+    SizeRange, TimeRange, WarningKind, parse_query, platform,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -118,6 +118,10 @@ enum UiEvent {
         elapsed_ms: u64,
         cancelled: bool,
         truncated: bool,
+        /// 查索引完成的搜索目录数。
+        indexed_roots: usize,
+        /// 索引还没建好、这次改为实时遍历的搜索目录数。
+        pending_roots: usize,
     },
 }
 
@@ -137,6 +141,10 @@ impl From<SearchHit> for UiHit {
                 .map(|d| d.as_millis() as i64),
         }
     }
+}
+
+fn millis(t: SystemTime) -> Option<i64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
 }
 
 /// 把界面请求转换成查询。顺序：设置 → 界面控件（类型、筛选面板）→ 搜索框里的筛选条件
@@ -175,6 +183,7 @@ fn build_query(req: &SearchRequest, settings: &Settings) -> Result<SearchQuery, 
 fn start_search(
     state: State<'_, AppState>,
     settings: State<'_, SettingsState>,
+    index: State<'_, IndexManager>,
     request: SearchRequest,
     search_id: u64,
     on_event: Channel<UiEvent>,
@@ -182,7 +191,7 @@ fn start_search(
     state.replace(None);
     let options = SearchOptions { batch_size: 1000, ..Default::default() };
     let query = build_query(&request, &settings.get())?;
-    let handle = searcher_core::search(query, options).map_err(|e| e.to_string())?;
+    let handle = searcher_core::search_with_index(query, options, &index).map_err(|e| e.to_string())?;
     state.replace(Some(handle.cancel_token()));
 
     std::thread::spawn(move || {
@@ -212,6 +221,8 @@ fn start_search(
                     elapsed_ms: s.elapsed.as_millis() as u64,
                     cancelled: s.cancelled,
                     truncated: s.truncated,
+                    indexed_roots: s.indexed_roots,
+                    pending_roots: s.pending_roots,
                 },
             };
             if on_event.send(ui).is_err() {
@@ -304,13 +315,59 @@ fn get_settings(state: State<'_, SettingsState>) -> SettingsInfo {
     }
 }
 
-/// 检查并保存设置，返回规范化后的设置。之后开始的搜索立即使用新设置。
+/// 检查并保存设置，返回规范化后的设置。之后开始的搜索立即使用新设置；
+/// 索引目录或影响索引内容的设置变了的话，相应的索引会重新建立。
 #[tauri::command]
-fn save_settings(state: State<'_, SettingsState>, settings: Settings) -> Result<Settings, String> {
+fn save_settings(
+    state: State<'_, SettingsState>,
+    index: State<'_, IndexManager>,
+    settings: Settings,
+) -> Result<Settings, String> {
     let settings = settings.normalized()?;
+    settings.check_index_roots()?;
     settings::save(&state.path, &settings)?;
     *state.current.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    index.configure(settings.index_configs());
     Ok(settings)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiIndexStatus {
+    root: String,
+    /// `loading` | `building` | `verifying` | `ready` | `failed`
+    phase: &'static str,
+    entries: u64,
+    scanned: u64,
+    /// 毫秒时间戳。
+    updated: Option<i64>,
+    unreadable: u64,
+    error: Option<String>,
+    watch_error: Option<String>,
+}
+
+#[tauri::command]
+fn index_status(index: State<'_, IndexManager>) -> Vec<UiIndexStatus> {
+    index
+        .status()
+        .into_iter()
+        .map(|s| UiIndexStatus {
+            root: s.root.to_string_lossy().into_owned(),
+            phase: s.phase.as_str(),
+            entries: s.entries,
+            scanned: s.scanned,
+            updated: s.updated.and_then(millis),
+            unreadable: s.unreadable,
+            error: s.error,
+            watch_error: s.watch_error,
+        })
+        .collect()
+}
+
+/// 重新完整扫描所有索引目录。
+#[tauri::command]
+fn rebuild_index(index: State<'_, IndexManager>) {
+    index.rebuild();
 }
 
 /// 弹出"保存"对话框并导出结果。用户取消时返回 `None`，否则返回保存的路径。
@@ -349,7 +406,7 @@ fn open_privacy_settings(app: AppHandle) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -358,6 +415,10 @@ fn main() {
             let dir = app.path().app_config_dir()?;
             let path = dir.join(settings::FILE_NAME);
             let (current, load_error) = settings::load(&path);
+            // 索引快照放在缓存目录：删掉也没关系，只是下次要重新扫描。
+            let index = IndexManager::new(app.path().app_cache_dir().ok().map(|d| d.join("index")));
+            index.configure(current.index_configs());
+            app.manage(index);
             app.manage(SettingsState { path, current: Mutex::new(current), load_error });
             Ok(())
         })
@@ -373,9 +434,17 @@ fn main() {
             get_settings,
             save_settings,
             export_results,
+            index_status,
+            rebuild_index,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("启动 Searcher 失败");
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            // 停止监听并保存索引快照，下次启动可以直接使用。
+            app.state::<IndexManager>().shutdown();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -444,10 +513,13 @@ mod tests {
             elapsed_ms: 3,
             cancelled: false,
             truncated: false,
+            indexed_roots: 1,
+            pending_roots: 0,
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "done");
         assert_eq!(v["searchId"], 7);
         assert_eq!(v["elapsedMs"], 3);
+        assert_eq!(v["indexedRoots"], 1);
     }
 }

@@ -16,6 +16,7 @@
 
 pub mod error;
 pub mod exclude;
+pub mod index;
 pub mod matcher;
 pub mod platform;
 pub mod query;
@@ -25,6 +26,7 @@ pub mod syntax;
 pub mod text;
 
 pub use error::{ParseError, QueryError};
+pub use index::{IndexConfig, IndexManager, IndexPhase, IndexStatus};
 pub use query::{
     CaseMode, EntryKind, KindFilter, MatchTarget, SearchQuery, SizeRange, Term, TermKind, TimeRange,
     format_local_time, parse_duration, parse_size,
@@ -32,6 +34,6 @@ pub use query::{
 pub use scanner::absolutize;
 pub use service::{
     CancelToken, Progress, SearchEvent, SearchHandle, SearchHit, SearchOptions, SearchOutcome, SearchStats,
-    SearchWarning, WarningKind, search, search_all,
+    SearchWarning, WarningKind, search, search_all, search_with_index,
 };
 pub use syntax::{ParsedQuery, parse_query, parse_terms};

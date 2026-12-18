@@ -2,7 +2,7 @@
 
 跨平台（Windows / macOS）的文件、文件夹查找工具。设计说明见 [DESIGN.md](DESIGN.md)。
 
-当前进度：M3，核心引擎、命令行版本和图形界面（含筛选、导出、设置、历史与收藏）已完成。
+当前进度：M4，核心引擎、命令行版本、图形界面（含筛选、导出、设置、历史与收藏）和索引即时搜索已完成。
 
 ## 构建
 
@@ -32,10 +32,16 @@ cargo run -p searcher-app               # 启动图形界面（调试版）
 - 范围：默认主目录，可添加多个文件夹，或选“所有本地磁盘”；点范围标签上的 ☆ 收藏，之后在“常用文件夹”里一键选择。
 - 结果：边搜边显示，点击表头排序，匹配部分高亮；“导出”可按当前排序导出为 CSV（Excel 可直接打开）或 JSON。
 - 搜索历史：搜索框右侧的时钟按钮；只保存在本机。
-- 设置（工具栏齿轮或 `⌘,`）：主题、跟随符号链接、不进入其他磁盘、系统目录排除、自定义排除规则、最多结果数、扫描线程数。
+- 索引（设置 → 索引，默认关闭）：为常用文件夹建立索引，之后在这些文件夹里搜索不再遍历磁盘，几毫秒出结果（57 万个条目上实测 2–44 毫秒，实时搜索约 1.6 秒）。
+  - Searcher 打开期间监听文件变化、自动更新；退出时把索引保存到缓存目录，下次打开立即可用，同时在后台重新扫描核对。
+  - 排除规则、符号链接等设置同样适用于索引；结果与实时搜索完全一致。索引还没建好时，这些文件夹照常实时搜索。
+  - 状态栏会显示“查索引”或“索引尚未建好，本次为实时搜索”。
+- 设置（工具栏齿轮或 `⌘,`）：主题、跟随符号链接、不进入其他磁盘、系统目录排除、自定义排除规则、最多结果数、扫描线程数、索引。
   保存在配置文件里，也可以直接编辑：
   - macOS：`~/Library/Application Support/com.dapaonline.searcher/config.toml`
   - Windows：`%APPDATA%\com.dapaonline.searcher\config.toml`
+
+  索引快照在缓存目录的 `index/` 下（macOS：`~/Library/Caches/com.dapaonline.searcher/`，Windows：`%LOCALAPPDATA%\com.dapaonline.searcher\`），删掉也没关系，只是下次要重新扫描。
 - 快捷键（Windows 上 ⌘ 换成 Ctrl）：
 
 | 操作 | 快捷键 |
@@ -104,14 +110,17 @@ searcher -t d -H --json node_modules ~/projects
 cargo test --all                               # 单元 + 集成测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
+
+# 索引性能测试：建立索引，并比较索引查询与实时遍历的耗时
+cargo run --release -p searcher-core --example index_bench -- /System /usr
 ```
 
 代码结构：
 
 ```
-crates/searcher-core   核心引擎：查询模型、匹配、排除、并行遍历、搜索服务、平台抽象层
+crates/searcher-core   核心引擎：查询模型、匹配、排除、并行遍历、索引（index/）、搜索服务、平台抽象层
 crates/searcher-cli    命令行程序 `searcher`
-app/src-tauri          图形界面后端（Tauri 命令：搜索、取消、打开、定位、复制、设置、导出）
+app/src-tauri          图形界面后端（Tauri 命令：搜索、取消、打开、定位、复制、设置、导出、索引状态）
 app/ui                 图形界面前端（原生 HTML/CSS/JS，无构建步骤）
 scripts/preview.py     在浏览器里预览界面（不缓存的本地静态服务器）
 ```

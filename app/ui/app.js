@@ -48,6 +48,9 @@
     defaultExcludesHint: $('default-excludes-hint'),
     historySummary: $('history-summary'),
     historyClear: $('history-clear'),
+    indexStatus: $('index-status'),
+    indexAdd: $('index-add'),
+    indexRebuild: $('index-rebuild'),
     kind: $('kind'),
     hidden: $('hidden'),
     banner: $('banner'),
@@ -84,6 +87,7 @@
     // 配置文件中的设置（Rust 侧 settings.rs）
     settings: null,
     settingsPath: '',
+    indexPoll: 0,
     // 当前搜索
     searchId: 0,
     text: '',
@@ -481,7 +485,10 @@
       if (p) text += ` · 已扫描 ${fmtNum(p.entries)} 项 · ${fmtSecs(p.elapsedMs)}`;
     } else if (state.done) {
       const d = state.done;
-      text = `找到 ${fmtNum(d.hits)} 项 · 扫描 ${fmtNum(d.entries)} 项 · 用时 ${fmtSecs(d.elapsedMs)}`;
+      const allIndexed = d.indexedRoots > 0 && d.indexedRoots >= state.roots.length;
+      const how = allIndexed ? '查索引' : d.indexedRoots > 0 ? `扫描（其中 ${d.indexedRoots} 个文件夹查索引）` : '扫描';
+      text = `找到 ${fmtNum(d.hits)} 项 · ${how} ${fmtNum(d.entries)} 项 · 用时 ${fmtSecs(d.elapsedMs)}`;
+      if (d.pendingRoots > 0) text += ' · 索引尚未建好，本次为实时搜索';
       if (d.truncated) text += ` · 结果过多，只显示前 ${fmtNum(d.hits)} 项，请缩小范围`;
       if (d.cancelled) text += ' · 已取消';
     } else {
@@ -894,12 +901,16 @@
       state.info.platform === 'windows' ? '回收站、WinSxS 等' : isMac() ? '/System/Volumes/Data、废纸篓等' : '/proc、/sys 等';
     el.settingsReveal.title = state.settingsPath;
     el.historySummary.textContent = `已记录 ${state.history.length} 条（只保存在本机）`;
+    form.index_enabled.checked = s.index.enabled;
+    form.index_roots.value = s.index.roots.join('\n');
     el.settingsError.hidden = true;
     el.settings.hidden = false;
     form.theme.focus();
+    pollIndexStatus();
   }
 
   function closeSettings() {
+    clearTimeout(state.indexPoll);
     el.settings.hidden = true;
     applyTheme(state.settings?.ui.theme ?? 'system'); // 撤销未保存的主题预览
     el.query.focus();
@@ -917,18 +928,66 @@
         max_results: Number(form.max_results.value),
         threads: Number(form.threads.value),
       },
+      index: { enabled: form.index_enabled.checked, roots: form.index_roots.value.split('\n') },
       ui: { theme: form.theme.value },
     };
     try {
       state.settings = await backend.invoke('save_settings', { settings: next });
       writeJson(THEME_KEY, state.settings.ui.theme);
+      const indexing = state.settings.index.enabled;
       closeSettings();
-      toast('设置已保存');
+      toast(indexing ? '设置已保存，索引会在后台建立或更新' : '设置已保存');
       scheduleSearch(0);
     } catch (err) {
       el.settingsError.textContent = String(err);
       el.settingsError.hidden = false;
     }
+  }
+
+  // 设置对话框打开期间每秒刷新索引状态。
+  async function pollIndexStatus() {
+    clearTimeout(state.indexPoll);
+    if (el.settings.hidden) return;
+    try {
+      renderIndexStatus(await backend.invoke('index_status'));
+    } catch {
+      // 读取状态失败不影响设置对话框的其余部分。
+    }
+    state.indexPoll = setTimeout(pollIndexStatus, 1000);
+  }
+
+  function indexStateText(s) {
+    const n = fmtNum(s.entries);
+    switch (s.phase) {
+      case 'loading':
+        return ['正在读取上次的索引…', ''];
+      case 'building':
+        return [`正在建立索引 · 已扫描 ${fmtNum(s.scanned)} 项`, ''];
+      case 'verifying':
+        return [`可以搜索（${n} 项）· 正在后台核对变化，已扫描 ${fmtNum(s.scanned)} 项`, 'ok'];
+      case 'ready': {
+        let t = `就绪 · ${n} 项 · 上次完整扫描 ${formatTime(s.updated)}`;
+        if (s.unreadable > 0) t += ` · ${fmtNum(s.unreadable)} 个目录无法读取`;
+        if (s.watchError) return [`${t} · 无法监听文件变化，不会自动更新（${s.watchError}）`, 'bad'];
+        return [t, 'ok'];
+      }
+      default:
+        return [`出错：${s.error ?? '未知原因'}`, 'bad'];
+    }
+  }
+
+  function renderIndexStatus(list) {
+    el.indexRebuild.hidden = list.length === 0;
+    el.indexStatus.replaceChildren(
+      ...list.map((s) => {
+        const [text, cls] = indexStateText(s);
+        const root = h('span', displayDir(s.root), 'root');
+        root.title = s.root;
+        const li = h('li');
+        li.append(root, h('span', text, `state ${cls}`));
+        return li;
+      }),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1013,6 +1072,28 @@
       if (e.target === el.settings) closeSettings();
     });
     el.settingsReveal.onclick = () => act('reveal_path', { path: state.settingsPath });
+    el.settingsForm.elements.index_enabled.addEventListener('change', (e) => {
+      const roots = el.settingsForm.elements.index_roots;
+      if (e.target.checked && !roots.value.trim()) roots.value = '~';
+    });
+    el.indexAdd.onclick = async () => {
+      try {
+        const dir = await backend.invoke('pick_folder');
+        if (!dir) return;
+        const roots = el.settingsForm.elements.index_roots;
+        const lines = roots.value.split('\n').map((l) => l.trim()).filter(Boolean);
+        if (!lines.includes(dir) && !lines.includes(displayDir(dir))) lines.push(displayDir(dir));
+        roots.value = lines.join('\n');
+        el.settingsForm.elements.index_enabled.checked = true;
+      } catch (err) {
+        toast(String(err));
+      }
+    };
+    el.indexRebuild.onclick = async () => {
+      await backend.invoke('rebuild_index').catch(() => {});
+      toast('正在重新建立索引，期间仍可使用现有索引搜索');
+      pollIndexStatus();
+    };
     el.historyClear.onclick = () => {
       state.history = [];
       writeJson(HISTORY_KEY, state.history);
@@ -1163,7 +1244,7 @@
 
   const numFmt = new Intl.NumberFormat('zh-CN');
   const fmtNum = (n) => numFmt.format(n);
-  const fmtSecs = (ms) => `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} 秒`;
+  const fmtSecs = (ms) => (ms < 1000 ? `${Math.max(1, Math.round(ms))} 毫秒` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} 秒`);
 
   function formatSize(bytes) {
     if (bytes == null) return '';

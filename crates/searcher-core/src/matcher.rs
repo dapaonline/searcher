@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::fs::Metadata;
 use std::path::Path;
+use std::time::SystemTime;
 
 use globset::{GlobBuilder, GlobMatcher};
 use memchr::memmem;
@@ -117,19 +118,29 @@ impl Matcher {
     }
 
     pub fn matches_metadata(&self, kind: EntryKind, md: &Metadata) -> bool {
-        if let Some(size) = &self.size {
+        self.matches_attrs(kind, md.len(), md.modified().ok())
+    }
+
+    /// 与 [`Matcher::matches_metadata`] 相同，但直接给出大小和修改时间（索引里存的值）。
+    pub fn matches_attrs(&self, kind: EntryKind, size: u64, modified: Option<SystemTime>) -> bool {
+        if let Some(range) = &self.size {
             // 目录的"大小"没有统一含义，设置了大小筛选时只匹配文件。
-            if kind != EntryKind::File || !size.contains(md.len()) {
+            if kind != EntryKind::File || !range.contains(size) {
                 return false;
             }
         }
         if let Some(range) = &self.modified {
-            match md.modified() {
-                Ok(t) if range.contains(t) => {}
+            match modified {
+                Some(t) if range.contains(t) => {}
                 _ => return false,
             }
         }
         true
+    }
+
+    /// 是否有关键字匹配完整路径（为 false 时 [`Matcher::matches_name`] 不会用到路径参数）。
+    pub fn needs_path(&self) -> bool {
+        self.terms.iter().any(|t| t.target == MatchTarget::FullPath)
     }
 }
 

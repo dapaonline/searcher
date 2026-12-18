@@ -158,6 +158,20 @@
             </label>
           </fieldset>
           <fieldset>
+            <legend>索引</legend>
+            <label class="check"><input name="index_enabled" type="checkbox"> <span>为常用文件夹建立索引，搜索这些文件夹时即时出结果</span></label>
+            <label class="block-field"><span>建立索引的文件夹（每行一个，<code>~</code> 表示主目录）</span>
+              <textarea name="index_roots" rows="2" spellcheck="false" placeholder="~"></textarea>
+            </label>
+            <div class="row-field">
+              <button id="index-add" class="link" type="button">添加文件夹…</button>
+              <span class="spacer-flex"></span>
+              <button id="index-rebuild" class="link" type="button">重新建立索引</button>
+            </div>
+            <ul id="index-status" class="index-status" aria-live="polite"></ul>
+            <span class="hint">Searcher 打开期间会监听文件变化、自动更新索引；排除规则等设置同样适用于索引。索引只保存在本机。</span>
+          </fieldset>
+          <fieldset>
             <legend>历史</legend>
             <div class="row-field">
               <span id="history-summary" class="hint"></span>

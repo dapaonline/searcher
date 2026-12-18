@@ -18,15 +18,15 @@ use crate::service::{CancelToken, SearchHit, SearchWarning, WarningKind};
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub roots: Vec<PathBuf>,
-    matcher: Matcher,
-    excluder: Excluder,
-    include_hidden: bool,
-    follow_symlinks: bool,
-    same_file_system: bool,
-    max_depth: Option<usize>,
-    limit: Option<usize>,
-    with_metadata: bool,
-    threads: usize,
+    pub matcher: Matcher,
+    pub excluder: Excluder,
+    pub include_hidden: bool,
+    pub follow_symlinks: bool,
+    pub same_file_system: bool,
+    pub max_depth: Option<usize>,
+    pub limit: Option<usize>,
+    pub with_metadata: bool,
+    pub threads: usize,
 }
 
 impl Plan {
@@ -184,7 +184,7 @@ fn visit(
     }
 }
 
-fn to_warning(err: &ignore::Error) -> SearchWarning {
+pub(crate) fn to_warning(err: &ignore::Error) -> SearchWarning {
     fn path_of(e: &ignore::Error) -> Option<PathBuf> {
         match e {
             ignore::Error::WithPath { path, .. } => Some(path.clone()),

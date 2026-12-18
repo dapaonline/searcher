@@ -263,6 +263,12 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .block-field { display: flex; flex-direction: column; gap: 6px; color: var(--fg-soft); }
 .block-field textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
 .modal .hint { color: var(--fg-faint); font-size: 12px; }
+.index-status { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.index-status:empty { display: none; }
+.index-status li { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.index-status .root { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--fg); flex-shrink: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.index-status .state { color: var(--fg-soft); min-width: 0; }
+.index-status .state.bad { color: var(--danger); }
 .form-error { color: var(--danger); margin: 8px 0 0; white-space: pre-wrap; }
 .modal-foot { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
 .btn { border: 1px solid var(--border); background: var(--bg-soft); border-radius: 6px; padding: 4px 14px; cursor: pointer; }

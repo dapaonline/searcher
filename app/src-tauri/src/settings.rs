@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use searcher_core::SearchQuery;
 use searcher_core::exclude::Excluder;
+use searcher_core::{IndexConfig, SearchQuery, platform};
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "config.toml";
@@ -15,6 +15,7 @@ pub const FILE_NAME: &str = "config.toml";
 #[serde(default)]
 pub struct Settings {
     pub search: SearchSettings,
+    pub index: IndexSettings,
     pub ui: UiSettings,
 }
 
@@ -33,6 +34,15 @@ pub struct SearchSettings {
     pub max_results: usize,
     /// 扫描线程数；0 表示自动。
     pub threads: usize,
+}
+
+/// 索引：为常用文件夹建立索引并监听变化，搜索这些文件夹时不再遍历磁盘。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct IndexSettings {
+    pub enabled: bool,
+    /// 要建立索引的文件夹，可以用 `~` 表示主目录。
+    pub roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,7 +90,55 @@ impl Settings {
         }
         let probe = SearchQuery { excludes: self.search.excludes.clone(), ..Default::default() };
         Excluder::new(&probe).map_err(|e| e.to_string())?;
+        let idx = &mut self.index;
+        let mut roots: Vec<String> = Vec::new();
+        for r in idx.roots.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+            if !roots.iter().any(|x| x == r) {
+                roots.push(r.to_string());
+            }
+        }
+        idx.roots = roots;
+        if idx.enabled && idx.roots.is_empty() {
+            return Err("启用索引时至少需要一个文件夹".into());
+        }
         Ok(self)
+    }
+
+    /// 从界面保存时额外检查：索引文件夹必须存在。（启动时读取配置文件不做这个检查，
+    /// 以免外接磁盘没插上时整个配置被当成无效；那种情况在索引状态里显示为出错。）
+    pub fn check_index_roots(&self) -> Result<(), String> {
+        if !self.index.enabled {
+            return Ok(());
+        }
+        for r in &self.index.roots {
+            if !platform::expand_tilde(r).is_dir() {
+                return Err(format!("索引文件夹不存在：{r}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 要建立索引的目录及其设置（排除规则等与搜索相同）。互相包含的只保留外层的。
+    pub fn index_configs(&self) -> Vec<IndexConfig> {
+        if !self.index.enabled {
+            return Vec::new();
+        }
+        let mut q = SearchQuery::default();
+        self.apply_to(&mut q);
+        let mut configs: Vec<IndexConfig> = self
+            .index
+            .roots
+            .iter()
+            .filter_map(|r| IndexConfig::new(platform::expand_tilde(r), &q).ok())
+            .collect();
+        configs.sort_by_key(|c| c.root.components().count());
+        let mut out: Vec<IndexConfig> = Vec::new();
+        for c in configs {
+            if !out.iter().any(|o| c.root.starts_with(&o.root)) {
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// 把设置应用到查询上。
@@ -173,5 +231,35 @@ mod tests {
         let mut bad = Settings::default();
         bad.search.max_results = 5;
         assert!(bad.normalized().is_err());
+        let bad = Settings {
+            index: IndexSettings { enabled: true, roots: vec![" ".into()] },
+            ..Default::default()
+        };
+        assert!(bad.normalized().unwrap_err().contains("至少"));
+    }
+
+    #[test]
+    fn index_configs_follow_search_settings_and_drop_nested_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().to_string_lossy().into_owned();
+        let inner = dir.path().join("inner").to_string_lossy().into_owned();
+        std::fs::create_dir(&inner).unwrap();
+
+        let mut s = Settings::default();
+        s.index.roots = vec![inner.clone(), format!(" {outer} "), outer.clone()];
+        assert!(s.index_configs().is_empty(), "未启用");
+        s.index.enabled = true;
+        s.search.excludes = vec!["target".into()];
+        let s = s.normalized().unwrap();
+        assert_eq!(s.index.roots, [inner, outer.clone()]);
+        s.check_index_roots().unwrap();
+        let configs = s.index_configs();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].root, dir.path());
+        assert_eq!(configs[0].excludes, ["target"]);
+
+        let mut missing = s.clone();
+        missing.index.roots.push(format!("{outer}/nope"));
+        assert!(missing.check_index_roots().unwrap_err().contains("nope"));
     }
 }
