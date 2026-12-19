@@ -40,7 +40,12 @@ struct CompiledTerm {
 
 #[derive(Debug)]
 enum TermMatcher {
-    Substring { finder: memmem::Finder<'static>, fold: bool },
+    /// `pinyin`：同时按拼音匹配（此时关键字一定是小写 ASCII）。
+    Substring {
+        finder: memmem::Finder<'static>,
+        fold: bool,
+        pinyin: bool,
+    },
     Glob(GlobMatcher),
     Regex(Regex),
 }
@@ -51,7 +56,8 @@ impl Matcher {
             .terms
             .iter()
             .map(|t| {
-                compile_term(t, query.case, if t.path { MatchTarget::FullPath } else { query.match_target })
+                let target = if t.path { MatchTarget::FullPath } else { query.match_target };
+                compile_term(t, query.case, target, query.pinyin)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let needs_fold = terms.iter().any(|t| matches!(t.inner, TermMatcher::Substring { fold: true, .. }));
@@ -91,9 +97,10 @@ impl Matcher {
                 let Prepared { text, folded } =
                     slot.get_or_insert_with(|| Prepared::new(term.target, name, path, self.needs_fold));
                 let hit = match &term.inner {
-                    TermMatcher::Substring { finder, fold } => {
+                    TermMatcher::Substring { finder, fold, pinyin } => {
                         let hay: &str = if *fold { folded.as_deref().unwrap_or(text) } else { text };
                         finder.find(hay.as_bytes()).is_some()
+                            || (*pinyin && crate::pinyin::find(text, needle_str(finder)).is_some())
                     }
                     TermMatcher::Glob(g) => g.is_match(&**text),
                     TermMatcher::Regex(r) => r.is_match(text),
@@ -158,18 +165,38 @@ impl Matcher {
             if term.negate || term.target != MatchTarget::Name {
                 continue;
             }
-            let TermMatcher::Substring { finder, fold } = &term.inner else { continue };
+            let TermMatcher::Substring { finder, fold, pinyin } = &term.inner else { continue };
             let Prepared { text, folded } = prepared.get_or_insert_with(|| {
                 Prepared::new(MatchTarget::Name, name, Path::new(""), self.needs_fold)
             });
             let hay: &str = if *fold { folded.as_deref().unwrap_or(text) } else { text };
-            quality += substring_quality(hay, text, finder.needle());
+            let mut q = substring_quality(hay, text, finder.needle());
+            if q == 0 && *pinyin {
+                q = pinyin_quality(text, needle_str(finder));
+            }
+            quality += q;
         }
         let quality = quality.min(SCORE_MAX_QUALITY);
         let shallow = 255 - depth.min(255) as u32;
         let short = 255 - name.chars().count().min(255) as u32;
         (quality << 16) | (shallow << 8) | short
     }
+}
+
+/// 拼音匹配的质量：覆盖整个名称（或去掉扩展名的部分）4，从开头匹配 3，其他位置 1。
+fn pinyin_quality(text: &str, needle: &str) -> u32 {
+    let Some(m) = crate::pinyin::find(text, needle) else { return 0 };
+    let stem = text.rfind('.').filter(|&d| d > 0).map_or(m.len, |d| text[..d].chars().count());
+    match m.start {
+        0 if m.end == m.len || m.end == stem => 4,
+        0 => 3,
+        _ => 1,
+    }
+}
+
+/// 子串关键字的文本（拼音匹配时一定是 ASCII）。
+fn needle_str<'a>(finder: &'a memmem::Finder<'_>) -> &'a str {
+    std::str::from_utf8(finder.needle()).unwrap_or_default()
 }
 
 /// 匹配质量合计的上限（占分数的高位）。
@@ -242,7 +269,12 @@ impl<'a> Prepared<'a> {
     }
 }
 
-fn compile_term(term: &Term, case: CaseMode, target: MatchTarget) -> Result<CompiledTerm, QueryError> {
+fn compile_term(
+    term: &Term,
+    case: CaseMode,
+    target: MatchTarget,
+    pinyin: bool,
+) -> Result<CompiledTerm, QueryError> {
     let case_sensitive = match case {
         CaseMode::Sensitive => true,
         CaseMode::Insensitive => false,
@@ -255,9 +287,13 @@ fn compile_term(term: &Term, case: CaseMode, target: MatchTarget) -> Result<Comp
     let inner = match term.kind {
         TermKind::Substring => {
             let needle = if case_sensitive { pattern.into_owned() } else { fold(&pattern).into_owned() };
+            // 拼音只用于名称、不区分大小写的关键字（智能大小写下写了大写字母就不用拼音）。
+            let pinyin =
+                pinyin && !case_sensitive && target == MatchTarget::Name && crate::pinyin::eligible(&needle);
             TermMatcher::Substring {
                 finder: memmem::Finder::new(needle.as_bytes()).into_owned(),
                 fold: !case_sensitive,
+                pinyin,
             }
         }
         TermKind::Glob => {
@@ -408,6 +444,38 @@ mod tests {
         let none = m(vec![]);
         assert!(none.score("zzzz", 1) > none.score("a", 2));
         assert!(none.score("a", 1) > none.score("ab", 1));
+    }
+
+    #[test]
+    fn pinyin_matching_is_opt_in_and_scored() {
+        let q = |terms: Vec<Term>, pinyin: bool| {
+            Matcher::new(&SearchQuery { terms, pinyin, ..Default::default() }).unwrap()
+        };
+        let off = q(vec![Term::substring("bg")], false);
+        assert!(!name_matches(&off, "年度报告.docx"));
+        let on = q(vec![Term::substring("bg")], true);
+        assert!(name_matches(&on, "年度报告.docx"));
+        assert!(name_matches(&on, "bg.txt"), "原样包含仍然匹配");
+        assert!(!name_matches(&on, "年度总结.docx"));
+        // 大写（智能大小写变成区分大小写）、单个字母、通配符、路径关键字都不用拼音。
+        assert!(!name_matches(&q(vec![Term::substring("BG")], true), "年度报告.docx"));
+        assert!(!name_matches(&q(vec![Term::substring("b")], true), "报告.docx"));
+        assert!(!name_matches(&q(vec![Term::glob("bg*")], true), "报告.docx"));
+        assert!(!on_path_matches(&q(vec![Term::substring("bg").on_path()], true), "/p/报告/a.txt"));
+        // 取反同样按拼音：排除"草稿"。
+        let neg = q(vec![Term::substring("bg"), Term::substring("cg").negated()], true);
+        assert!(name_matches(&neg, "报告.docx"));
+        assert!(!name_matches(&neg, "报告草稿.docx"));
+        // 分数：去扩展名后全部匹配 > 从开头 > 中间；原样匹配照常计分。
+        assert!(on.score("报告.docx", 1) > on.score("报告汇总.docx", 1));
+        assert!(on.score("报告汇总.docx", 1) > on.score("年度报告.docx", 1));
+        assert!(on.score("年度报告.docx", 1) >> 16 > 0);
+        assert!(on.score("bg.txt", 1) > on.score("报告.docx", 1), "原样完全相同的最靠前");
+    }
+
+    fn on_path_matches(matcher: &Matcher, path: &str) -> bool {
+        let p = Path::new(path);
+        matcher.matches_name(&p.file_name().unwrap().to_string_lossy(), p)
     }
 
     #[test]

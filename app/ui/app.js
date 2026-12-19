@@ -898,6 +898,7 @@
     setShortcutField(s.general.shortcut);
     for (const n of document.querySelectorAll('.tray-place')) n.textContent = isMac() ? '菜单栏' : '通知区域';
     form.theme.value = s.ui.theme;
+    form.pinyin.checked = s.search.pinyin;
     form.follow_symlinks.checked = s.search.follow_symlinks;
     form.same_file_system.checked = s.search.same_file_system;
     form.use_default_excludes.checked = s.search.use_default_excludes;
@@ -1016,6 +1017,7 @@
         excludes: form.excludes.value.split('\n'),
         max_results: Number(form.max_results.value),
         threads: Number(form.threads.value),
+        pinyin: form.pinyin.checked,
       },
       index: { enabled: form.index_enabled.checked, roots: form.index_roots.value.split('\n') },
       ui: { theme: form.theme.value },

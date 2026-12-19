@@ -529,6 +529,7 @@ mod tests {
         assert!(q.with_metadata);
         assert_eq!(q.limit, Some(100_000));
         assert!(q.use_default_excludes);
+        assert!(q.pinyin, "拼音匹配默认开启");
     }
 
     #[test]

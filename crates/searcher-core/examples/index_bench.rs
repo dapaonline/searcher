@@ -39,6 +39,20 @@ fn main() {
         ),
         ("大于 1MB", Box::new(|q| q.size = Some(searcher_core::SizeRange::parse(">1M").unwrap()))),
         ("不存在的名称", Box::new(|q| q.terms.push(Term::substring("zzzqqqxxx")))),
+        (
+            "拼音 bg",
+            Box::new(|q| {
+                q.terms.push(Term::substring("bg"));
+                q.pinyin = true;
+            }),
+        ),
+        (
+            "拼音 不存在 zzqx",
+            Box::new(|q| {
+                q.terms.push(Term::substring("zzqx"));
+                q.pinyin = true;
+            }),
+        ),
     ];
     let options = SearchOptions { progress_interval: None, ..Default::default() };
     for (label, f) in &cases {

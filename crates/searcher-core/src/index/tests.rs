@@ -75,6 +75,15 @@ fn queries(root: &Path) -> Vec<SearchQuery> {
     out.push(q(&|q| q.terms.push(Term::substring("report"))));
     out.push(q(&|q| q.terms.push(Term::substring("Report"))));
     out.push(q(&|q| q.terms.push(Term::substring("报告"))));
+    out.push(q(&|q| {
+        q.terms.push(Term::substring("ndbg"));
+        q.pinyin = true;
+    }));
+    out.push(q(&|q| {
+        q.terms.push(Term::substring("re"));
+        q.terms.push(Term::substring("bg").negated());
+        q.pinyin = true;
+    }));
     out.push(q(&|q| q.terms.push(Term::glob("*.pdf"))));
     out.push(q(&|q| q.terms.push(Term::regex(r"^IMG_\d+"))));
     out.push(q(&|q| {
@@ -128,6 +137,13 @@ fn index_matches_live_search() {
     for q in queries(dir.path()) {
         assert_same(&m, &q);
     }
+    // 拼音查询确实找到了中文名称（而不是两边都为空）。
+    let mut q = base_query(dir.path());
+    q.terms.push(Term::substring("ndbg"));
+    q.pinyin = true;
+    let (indexed, _) = both(&m, &q);
+    assert_eq!(indexed.len(), 1);
+    assert!(indexed[0].contains("年度报告.docx"), "{indexed:?}");
 }
 
 #[test]

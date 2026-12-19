@@ -111,3 +111,14 @@ fn stats_go_to_stderr() {
     let d = tree(&["a.txt"]);
     searcher(&d).args(["--stats", "a"]).assert().success().stderr(predicate::str::contains("找到 1 项"));
 }
+
+#[test]
+fn pinyin_is_opt_in() {
+    let d = tree(&["年度报告.docx", "会议纪要.md", "bg.txt"]);
+    let out = searcher(&d).arg("bg").assert().success().get_output().stdout.clone();
+    assert_eq!(lines(&out), ["bg.txt"]);
+    let out = searcher(&d).args(["--pinyin", "bg"]).assert().success().get_output().stdout.clone();
+    assert_eq!(lines(&out), ["bg.txt", "年度报告.docx"]);
+    let out = searcher(&d).args(["--pinyin", "hyjy"]).assert().success().get_output().stdout.clone();
+    assert_eq!(lines(&out), ["会议纪要.md"]);
+}

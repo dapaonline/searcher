@@ -66,6 +66,11 @@ struct Cli {
     #[arg(short = 'p', long)]
     full_path: bool,
 
+    /// 关键字同时按拼音匹配中文名称，如 bg、baogao 找到“报告”（只对不区分大小写、
+    /// 全是字母数字且至少两个字符的关键字生效）
+    #[arg(long, conflicts_with_all = ["glob", "regex"])]
+    pinyin: bool,
+
     /// 扩展名，逗号分隔或多次使用，如 -e pdf,docx
     #[arg(short = 'e', long = "ext", value_name = "EXT", value_delimiter = ',')]
     ext: Vec<String>,
@@ -283,6 +288,7 @@ fn build_query(cli: &Cli, roots: &[OutputRoot]) -> Result<SearchQuery, QueryErro
         CaseMode::Smart
     };
     query.match_target = if cli.full_path { MatchTarget::FullPath } else { MatchTarget::Name };
+    query.pinyin = cli.pinyin;
     query.kind = match cli.kind {
         None => KindFilter::Any,
         Some(KindArg::File) => KindFilter::File,

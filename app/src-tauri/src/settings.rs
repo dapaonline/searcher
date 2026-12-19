@@ -36,6 +36,8 @@ pub struct SearchSettings {
     pub max_results: usize,
     /// 扫描线程数；0 表示自动。
     pub threads: usize,
+    /// 拼音匹配：`bg`、`baogao` 也能找到"报告"。
+    pub pinyin: bool,
 }
 
 /// 索引：为常用文件夹建立索引并监听变化，搜索这些文件夹时不再遍历磁盘。
@@ -84,6 +86,7 @@ impl Default for SearchSettings {
             excludes: Vec::new(),
             max_results: 100_000,
             threads: 0,
+            pinyin: true,
         }
     }
 }
@@ -182,6 +185,7 @@ impl Settings {
         q.excludes = s.excludes.clone();
         q.threads = s.threads;
         q.limit = Some(s.max_results);
+        q.pinyin = s.pinyin;
     }
 }
 

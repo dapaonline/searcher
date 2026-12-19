@@ -37,6 +37,7 @@ cd app/src-tauri && CI=true cargo tauri build
 ## 图形界面
 
 - 输入即搜：空格分隔多个关键字，`-词` 排除，`*.pdf` 通配符，`"年度 报告"` 作为整体；`Aa` 区分大小写，`.*` 正则。
+- 拼音匹配（默认开启，设置 → 搜索里可以关）：`bg`、`baogao`、`baog` 都能找到“报告”，`2026ndbg` 找到“2026年度报告”；多音字的每个读音都算，ü 写作 `v` 或 `u`。只对全小写、全是字母数字、至少两个字符的关键字生效；拼音匹配到的部分不高亮。
 - 搜索框里可以直接写筛选条件：
 
 | 写法 | 含义 |
@@ -119,6 +120,9 @@ searcher -r '^IMG_\d{4}\.(jpe?g|heic)$' ~/Pictures
 # 多个关键字 / 排除关键字
 searcher 报告 -a 2026 -n 草稿
 
+# 拼音：找到“年度报告”“会议纪要”等
+searcher --pinyin ndbg ~/Documents
+
 # 只找文件夹，包含隐藏项，输出 JSON
 searcher -t d -H --json node_modules ~/projects
 ```
@@ -128,6 +132,7 @@ searcher -t d -H --json node_modules ~/projects
 ### 匹配规则
 
 - **大小写**：默认"智能大小写"，即关键字全小写时不区分大小写，含大写字母时区分；`-i` / `-s` 可强制。
+- **拼音**：`--pinyin` 让关键字同时按拼音匹配中文名称（命令行默认关闭，图形界面默认开启）。每个汉字可以用完整拼音或拼音的前几个字母（如首字母）匹配，非汉字原样匹配，要求是名称里连续的一段。
 - **Unicode**：文件名和关键字都先做 NFC 规范化。macOS 上以分解形式（NFD）存储的文件名也能正确匹配。
 - **隐藏文件**：默认跳过，`-H` 包含。Windows 上按"隐藏"属性判断，macOS 上按 `.` 开头判断。
 - **默认排除**：回收站、`System Volume Information`、`/System/Volumes/Data`（避免 macOS 重复遍历）等，`--no-default-excludes` 关闭。

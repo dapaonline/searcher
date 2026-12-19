@@ -18,6 +18,7 @@ pub mod error;
 pub mod exclude;
 pub mod index;
 pub mod matcher;
+pub mod pinyin;
 pub mod platform;
 pub mod query;
 mod scanner;

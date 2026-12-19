@@ -145,6 +145,9 @@ pub struct SearchQuery {
     pub with_metadata: bool,
     /// 扫描线程数，0 表示按平台默认值（见 [`crate::platform::default_threads`]）。
     pub threads: usize,
+    /// 名称关键字同时按拼音匹配中文名称（`bg` 找到"报告"），见 [`crate::pinyin`]。
+    /// 只对不区分大小写、全是字母数字且至少两个字符的子串关键字生效。
+    pub pinyin: bool,
 }
 
 impl SearchQuery {

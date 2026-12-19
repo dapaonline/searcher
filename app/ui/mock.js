@@ -203,7 +203,7 @@
   const SETTINGS_KEY = 'searcher.mock.config';
   const defaultSettings = () => ({
     general: { resident: true, shortcut: 'Alt+Space', launch_at_login: false },
-    search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0 },
+    search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0, pinyin: true },
     index: { enabled: false, roots: [] },
     ui: { theme: 'system' },
   });
@@ -211,7 +211,7 @@
     try {
       const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
       const d = defaultSettings();
-      return { ...d, ...saved, general: { ...d.general, ...saved.general } };
+      return { ...d, ...saved, general: { ...d.general, ...saved.general }, search: { ...d.search, ...saved.search } };
     } catch {
       return defaultSettings();
     }
