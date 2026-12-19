@@ -112,11 +112,40 @@
       });
   }
 
+  /** 简化版的相关度分数（规则同 Matcher::score）：匹配质量 > 深度浅 > 名称短。 */
+  function scorer(text, regex, caseSensitive) {
+    const needles = regex
+      ? []
+      : text
+          .trim()
+          .split(/\s+/)
+          .filter((t) => t && !t.startsWith('-') && !/[*?]/.test(t))
+          .map((t) => ({ t: caseSensitive || t !== t.toLowerCase() ? t : t.toLowerCase(), fold: !(caseSensitive || t !== t.toLowerCase()) }));
+    const baseDepth = home.split(sep).length;
+    return (e) => {
+      let q = 0;
+      for (const { t, fold } of needles) {
+        const n = fold ? e.name.toLowerCase() : e.name;
+        const dot = n.lastIndexOf('.');
+        const pos = n.indexOf(t);
+        if (pos < 0) continue;
+        if (n === t) q += 5;
+        else if (dot > 0 && n.slice(0, dot) === t) q += 4;
+        else if (pos === 0) q += 3;
+        else if (/[^\p{L}\p{N}]/u.test(n[pos - 1]) || (/[a-z]/.test(e.name[pos - 1]) && /[A-Z]/.test(e.name[pos]))) q += 2;
+        else q += 1;
+      }
+      const depth = e.path.split(sep).length - baseDepth;
+      return q * 65536 + (255 - Math.min(depth, 255)) * 256 + (255 - Math.min([...e.name].length, 255));
+    };
+  }
+
   function startSearch({ request, searchId, onEvent }) {
     cancel();
     const parsed = request.regex ? { text: request.text, filters: {} } : splitFilters(request.text);
     const f = parsed.filters;
     const matchers = terms(parsed.text, request.regex, request.caseSensitive);
+    const score = scorer(parsed.text, request.regex, request.caseSensitive);
     const kind = { file: 'file', f: 'file', dir: 'dir', d: 'dir', 文件: 'file', 文件夹: 'dir' }[f.type] || request.kind;
     const checks = [
       extFilter(f.ext ?? request.extensions ?? ''),
@@ -140,7 +169,7 @@
       for (; i < end; i++) {
         const e = entries[i];
         if (kind !== 'any' && e.kind !== kind) continue;
-        if (matchers.every((m) => m(e.name)) && checks.every((c) => c(e))) batch.push(e);
+        if (matchers.every((m) => m(e.name)) && checks.every((c) => c(e))) batch.push({ ...e, score: score(e) });
       }
       hits += batch.length;
       if (batch.length) onEvent.onmessage({ type: 'hits', searchId, hits: batch });

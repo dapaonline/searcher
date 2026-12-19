@@ -283,12 +283,11 @@
     size: (a, b) => (a.size ?? -1) - (b.size ?? -1),
     modified: (a, b) => (a.modified ?? 0) - (b.modified ?? 0),
   };
+  // 没有点表头时按相关度：分数高的在前（分数由后端算，见 Matcher::score），
+  // 同分按路径，保证每次顺序一致。
+  const byRelevance = (a, b) => b.score - a.score || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 
   function rebuildView(force) {
-    if (!state.sortKey) {
-      state.view = state.results;
-      return;
-    }
     const now = performance.now();
     // 重排间隔至少是上次排序耗时的 5 倍，结果很多时避免界面反复卡顿。
     const interval = Math.max(SORT_THROTTLE_MS, state.lastSortCost * 5);
@@ -300,8 +299,8 @@
       return;
     }
     const selectedPath = state.view[state.selected]?.path;
-    const cmp = comparators[state.sortKey];
-    const dir = state.sortDir;
+    const cmp = state.sortKey ? comparators[state.sortKey] : byRelevance;
+    const dir = state.sortKey ? state.sortDir : 1;
     state.view = state.results.slice().sort((a, b) => dir * cmp(a, b));
     state.lastSortAt = performance.now();
     state.lastSortCost = state.lastSortAt - now;
@@ -339,7 +338,6 @@
   }
 
   function renderAll() {
-    if (!state.sortKey) state.view = state.results;
     renderHeader();
     renderRows();
     renderEmpty();

@@ -47,7 +47,7 @@ fn config(root: &Path) -> IndexConfig {
 fn both(manager: &IndexManager, q: &SearchQuery) -> (Vec<String>, Vec<String>) {
     let summarize = |o: crate::service::SearchOutcome| {
         let mut v: Vec<String> =
-            o.hits.iter().map(|h| format!("{} {}", h.path.display(), h.kind.as_str())).collect();
+            o.hits.iter().map(|h| format!("{} {} {}", h.path.display(), h.kind.as_str(), h.score)).collect();
         v.sort();
         v
     };
@@ -162,6 +162,18 @@ fn limit_is_respected() {
     let options = SearchOptions { progress_interval: None, ..Default::default() };
     let outcome = search_with_index(q, options, &m).unwrap().collect();
     assert_eq!(outcome.hits.len(), 3);
+    assert!(outcome.stats.unwrap().truncated);
+
+    // 超过上限时留下的是最相关的：report.pdf（去掉扩展名后完全相同）、
+    // Report-final.PDF（开头相同、在第一层），而不是更深的 docs/old/report-2019.pdf。
+    let mut q = base_query(dir.path());
+    q.terms = vec![Term::substring("report")];
+    q.limit = Some(2);
+    let outcome = search_with_index(q, options, &m).unwrap().collect();
+    let mut names: Vec<String> =
+        outcome.hits.iter().map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["Report-final.PDF", "report.pdf"]);
     assert!(outcome.stats.unwrap().truncated);
 }
 

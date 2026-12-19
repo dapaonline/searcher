@@ -108,12 +108,19 @@ pub(crate) fn run(
         return;
     }
 
+    let mut scores: Vec<u32> = matched
+        .par_iter()
+        .with_min_len(4096)
+        .map(|&i| m.score(data.name(i), depth[i as usize - start] as usize))
+        .collect();
+
     // 结果上限与实时遍历共用同一个计数器（多个搜索目录时合计）。
+    // 实时遍历只能留下最先找到的 N 条；索引已经拿到全部匹配，留下分数最高的 N 条。
     if let Some(limit) = plan.limit {
         let already = counters.hits.load(Relaxed) as usize;
         let room = limit.saturating_sub(already);
         if matched.len() > room {
-            matched.truncate(room);
+            keep_best(&mut matched, &mut scores, room);
             counters.truncated.store(true, Relaxed);
         }
     }
@@ -122,10 +129,12 @@ pub(crate) fn run(
     let with_md = plan.with_metadata || needs_md;
     let batches: Vec<Vec<SearchHit>> = matched
         .par_chunks(1024)
-        .map(|chunk| {
+        .zip(scores.par_chunks(1024))
+        .map(|(chunk, chunk_scores)| {
             chunk
                 .iter()
-                .map(|&i| {
+                .zip(chunk_scores)
+                .map(|(&i, &score)| {
                     let e = data.entry(i);
                     let kind = e.kind();
                     let (size, modified) = if with_md {
@@ -133,7 +142,7 @@ pub(crate) fn run(
                     } else {
                         (None, None)
                     };
-                    SearchHit { path: data.path(i), kind, size, modified }
+                    SearchHit { path: data.path(i), kind, size, modified, score }
                 })
                 .collect()
         })
@@ -143,4 +152,19 @@ pub(crate) fn run(
             return;
         }
     }
+}
+
+/// 只留下分数最高的 `n` 条（分数相同时留下标在前的），保持原来的先后顺序。
+fn keep_best(matched: &mut Vec<u32>, scores: &mut Vec<u32>, n: usize) {
+    if n == 0 {
+        matched.clear();
+        scores.clear();
+        return;
+    }
+    let mut order: Vec<usize> = (0..matched.len()).collect();
+    order.select_nth_unstable_by(n - 1, |&a, &b| scores[b].cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(n);
+    order.sort_unstable();
+    *matched = order.iter().map(|&k| matched[k]).collect();
+    *scores = order.iter().map(|&k| scores[k]).collect();
 }

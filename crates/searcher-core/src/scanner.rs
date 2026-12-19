@@ -159,9 +159,14 @@ fn visit(
     }
 
     let m = &plan.matcher;
-    if !m.matches_kind(kind) || !m.matches_name(&entry.file_name().to_string_lossy(), entry.path()) {
+    if !m.matches_kind(kind) {
         return WalkState::Continue;
     }
+    let name = entry.file_name().to_string_lossy();
+    if !m.matches_name(&name, entry.path()) {
+        return WalkState::Continue;
+    }
+    let score = m.score(&name, entry.depth());
     let metadata = if m.needs_metadata() || plan.with_metadata { entry.metadata().ok() } else { None };
     if m.needs_metadata() && !metadata.as_ref().is_some_and(|md| m.matches_metadata(kind, md)) {
         return WalkState::Continue;
@@ -177,7 +182,7 @@ fn visit(
         Some(md) => (if md.is_file() { Some(md.len()) } else { None }, md.modified().ok()),
         None => (None, None),
     };
-    let hit = SearchHit { path: entry.into_path(), kind, size, modified };
+    let hit = SearchHit { path: entry.into_path(), kind, size, modified, score };
     match tx.send(ScanMsg::Hit(hit)) {
         Ok(()) => WalkState::Continue,
         Err(_) => WalkState::Quit,

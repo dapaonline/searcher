@@ -28,6 +28,8 @@ pub struct SearchHit {
     /// 只对文件有值，且仅在需要元数据时读取。
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
+    /// 相关度分数，越大越相关，见 [`crate::matcher::Matcher::score`]。
+    pub score: u32,
 }
 
 /// 单个路径的问题，不会中断搜索。

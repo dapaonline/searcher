@@ -88,6 +88,8 @@ struct UiHit {
     size: Option<u64>,
     /// 毫秒时间戳。
     modified: Option<i64>,
+    /// 相关度分数，越大越相关。
+    score: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +141,7 @@ impl From<SearchHit> for UiHit {
                 .modified
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64),
+            score: h.score,
         }
     }
 }

@@ -142,6 +142,75 @@ impl Matcher {
     pub fn needs_path(&self) -> bool {
         self.terms.iter().any(|t| t.target == MatchTarget::FullPath)
     }
+
+    /// 相关度分数，越大越相关。只取决于名称和相对搜索目录的深度，
+    /// 因此查索引和实时遍历对同一条目算出的分数相同。
+    ///
+    /// 依次比较：
+    /// 1. 名称关键字的匹配质量（多个关键字相加）：名称完全相同 5，去掉扩展名后相同 4，
+    ///    开头相同 3，从词的开头匹配 2，其他位置 1；通配符、正则、路径关键字不计分；
+    /// 2. 深度：越浅越靠前；
+    /// 3. 名称长度：越短越靠前。
+    pub fn score(&self, name: &str, depth: usize) -> u32 {
+        let mut quality = 0;
+        let mut prepared: Option<Prepared<'_>> = None;
+        for term in &self.terms {
+            if term.negate || term.target != MatchTarget::Name {
+                continue;
+            }
+            let TermMatcher::Substring { finder, fold } = &term.inner else { continue };
+            let Prepared { text, folded } = prepared.get_or_insert_with(|| {
+                Prepared::new(MatchTarget::Name, name, Path::new(""), self.needs_fold)
+            });
+            let hay: &str = if *fold { folded.as_deref().unwrap_or(text) } else { text };
+            quality += substring_quality(hay, text, finder.needle());
+        }
+        let quality = quality.min(SCORE_MAX_QUALITY);
+        let shallow = 255 - depth.min(255) as u32;
+        let short = 255 - name.chars().count().min(255) as u32;
+        (quality << 16) | (shallow << 8) | short
+    }
+}
+
+/// 匹配质量合计的上限（占分数的高位）。
+const SCORE_MAX_QUALITY: u32 = 0xff;
+
+/// 单个子串关键字的匹配质量。`hay` 是用来匹配的文本（可能已小写折叠），
+/// `original` 是折叠前的文本，用来识别 `camelCase` 这样的词边界。
+fn substring_quality(hay: &str, original: &str, needle: &[u8]) -> u32 {
+    let h = hay.as_bytes();
+    if needle.is_empty() {
+        return 0;
+    }
+    if h == needle || (h.first() == Some(&b'.') && &h[1..] == needle) {
+        return 5;
+    }
+    if let Some(dot) = hay.rfind('.')
+        && dot > 0
+        && &h[..dot] == needle
+    {
+        return 4;
+    }
+    if h.starts_with(needle) {
+        return 3;
+    }
+    // 折叠没有改变字节偏移时，才能拿原文判断大小写边界。
+    let same_layout = original.len() == hay.len();
+    let mut found = false;
+    for pos in memmem::find_iter(h, needle) {
+        found = true;
+        let prev = hay[..pos].chars().next_back();
+        if prev.is_some_and(|c| !c.is_alphanumeric()) {
+            return 2;
+        }
+        if same_layout {
+            let o = original.as_bytes();
+            if o[pos].is_ascii_uppercase() && o[pos - 1].is_ascii_lowercase() {
+                return 2;
+            }
+        }
+    }
+    found as u32
 }
 
 /// 用于匹配的文本：NFC 规范化后的名称或路径，以及（需要时）小写折叠后的版本。
@@ -311,6 +380,34 @@ mod tests {
         let matcher = m(vec![Term::substring("src").on_path().negated()]);
         assert!(!matcher.matches_name("a", Path::new("/p/src/a")));
         assert!(matcher.matches_name("a", Path::new("/p/lib/a")));
+    }
+
+    #[test]
+    fn score_prefers_better_matches_then_shallower_then_shorter() {
+        let matcher = m(vec![Term::substring("report")]);
+        let s = |name: &str, depth: usize| matcher.score(name, depth);
+        // 匹配质量：完全相同 > 去掉扩展名相同 > 开头 > 词首 > 中间。
+        assert!(s("report", 3) > s("report.pdf", 3));
+        assert!(s("report.pdf", 3) > s("reports.pdf", 3));
+        assert!(s("reports.pdf", 3) > s("annual-report.pdf", 3));
+        assert!(s("annual-report.pdf", 3) > s("annualreport.pdf", 3));
+        assert_eq!(s(".report", 3) >> 16, s("report", 3) >> 16, "隐藏文件的点不影响匹配质量");
+        // 质量优先于深度，深度优先于名称长度。
+        assert!(s("report.pdf", 9) > s("reports.pdf", 1));
+        assert!(s("report-final-v2.pdf", 1) > s("report-x.pdf", 2));
+        assert!(s("report-x.pdf", 2) > s("report-final.pdf", 2));
+        // 大小写不敏感时照样识别 camelCase 词边界和"开头相同"。
+        assert_eq!(s("Report.PDF", 1), s("report.pdf", 1));
+        assert!(s("AnnualReport.pdf", 1) > s("annualreport.pdf", 1));
+        // 多个关键字的质量相加；取反、通配符、路径关键字不计分。
+        let two = m(vec![Term::substring("2026"), Term::substring("报告"), Term::glob("*.docx")]);
+        assert!(two.score("2026 报告.docx", 1) > two.score("2026年度报告.docx", 1));
+        let negated = m(vec![Term::substring("draft").negated()]);
+        assert_eq!(negated.score("a.txt", 1), negated.score("b.txt", 1));
+        // 没有关键字时只按深度和名称长度。
+        let none = m(vec![]);
+        assert!(none.score("zzzz", 1) > none.score("a", 2));
+        assert!(none.score("a", 1) > none.score("ab", 1));
     }
 
     #[test]
