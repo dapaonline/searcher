@@ -67,8 +67,37 @@ def render(size):
     return rows
 
 
-def png_bytes(size):
-    raw = b"".join(b"\0" + r for r in render(size))
+def render_tray(size):
+    """菜单栏 / 通知区域图标：只有放大镜，黑色加透明度（macOS 按"模板图像"自动适配深浅色）。"""
+    n = size * SS
+    cx, cy, ring_r, ring_w = 0.42 * n, 0.42 * n, 0.27 * n, 0.11 * n
+    h0 = (cx + ring_r * math.cos(math.pi / 4), cy + ring_r * math.sin(math.pi / 4))
+    h1 = (0.88 * n, 0.88 * n)
+    handle_w = 0.07 * n
+
+    def seg_dist(px, py):
+        (ax, ay), (bx, by) = h0, h1
+        dx, dy = bx - ax, by - ay
+        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    rows = []
+    for y in range(size):
+        row = bytearray()
+        for x in range(size):
+            hits = 0
+            for sy in range(SS):
+                for sx in range(SS):
+                    px, py = x * SS + sx + 0.5, y * SS + sy + 0.5
+                    if abs(math.hypot(px - cx, py - cy) - ring_r) <= ring_w / 2 or seg_dist(px, py) <= handle_w:
+                        hits += 1
+            row += bytes([0, 0, 0, round(255 * hits / (SS * SS))])
+        rows.append(bytes(row))
+    return rows
+
+
+def png_bytes(size, renderer=None):
+    raw = b"".join(b"\0" + r for r in (renderer or render)(size))
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
@@ -94,6 +123,7 @@ def main():
     write("128x128.png", png(128))
     write("128x128@2x.png", png(256))
     write("icon.png", png(512))
+    write("tray.png", png_bytes(36, render_tray))  # 18 pt @2x
 
     # ICO：内嵌 PNG（Windows Vista 起支持）。
     sizes = [16, 32, 48, 256]

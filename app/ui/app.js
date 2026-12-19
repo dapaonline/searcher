@@ -13,7 +13,9 @@
   const FILTER_TOKEN = /^-?(type|kind|ext|size|modified|mtime|in|re|regex|path):/i;
 
   const tauri = window.__TAURI__;
-  const backend = tauri ? { invoke: tauri.core.invoke, Channel: tauri.core.Channel } : window.SearcherMock;
+  const backend = tauri
+    ? { invoke: tauri.core.invoke, Channel: tauri.core.Channel, listen: tauri.event.listen }
+    : window.SearcherMock;
 
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -41,6 +43,9 @@
     fClear: $('f-clear'),
     settings: $('settings'),
     settingsForm: $('settings-form'),
+    shortcutInput: $('shortcut-input'),
+    shortcutClear: $('shortcut-clear'),
+    shortcutDefault: $('shortcut-default'),
     settingsClose: $('settings-close'),
     settingsCancel: $('settings-cancel'),
     settingsReveal: $('settings-reveal'),
@@ -888,6 +893,10 @@
     const s = state.settings;
     if (!s) return;
     const form = el.settingsForm.elements;
+    form.resident.checked = s.general.resident;
+    form.launch_at_login.checked = s.general.launch_at_login;
+    setShortcutField(s.general.shortcut);
+    for (const n of document.querySelectorAll('.tray-place')) n.textContent = isMac() ? '菜单栏' : '通知区域';
     form.theme.value = s.ui.theme;
     form.follow_symlinks.checked = s.search.follow_symlinks;
     form.same_file_system.checked = s.search.same_file_system;
@@ -903,8 +912,85 @@
     form.index_roots.value = s.index.roots.join('\n');
     el.settingsError.hidden = true;
     el.settings.hidden = false;
-    form.theme.focus();
+    form.resident.focus();
     pollIndexStatus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 快捷键录制：点击输入框后按下组合键；Esc 取消，Delete / Backspace 清除
+  // ---------------------------------------------------------------------------
+  const DEFAULT_SHORTCUT = 'Alt+Space';
+  const MOD_ORDER = ['Ctrl', 'Alt', 'Shift', 'Super'];
+  const MOD_CODES = /^(Control|Alt|Shift|Meta|OS)(Left|Right)?$/;
+  const KEY_LABELS = {
+    Space: 'Space', Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Quote: "'", Backquote: '`',
+    BracketLeft: '[', BracketRight: ']', Backslash: '\\', Minus: '-', Equal: '=', Enter: '↩', Tab: '⇥',
+    ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
+  };
+
+  /** 快捷键文本（如 `Alt+Shift+KeyF`）转成给人看的写法：macOS ⌥⇧F，Windows Alt+Shift+F。 */
+  function shortcutLabel(text) {
+    if (!text) return '';
+    const parts = text.split('+');
+    const key = parts.pop();
+    const mods = parts.map((m) => ({ control: 'Ctrl', ctrl: 'Ctrl', option: 'Alt', alt: 'Alt', shift: 'Shift', super: 'Super', cmd: 'Super', command: 'Super' })[m.toLowerCase()] || m);
+    const keyLabel = KEY_LABELS[key] || key.replace(/^Key/, '').replace(/^Digit/, '').replace(/^Numpad/, 'Num');
+    if (isMac()) {
+      const sym = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Super: '⌘' };
+      return MOD_ORDER.filter((m) => mods.includes(m)).map((m) => sym[m]).join('') + keyLabel;
+    }
+    const name = { Ctrl: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Super: 'Win' };
+    return [...MOD_ORDER.filter((m) => mods.includes(m)).map((m) => name[m]), keyLabel].join('+');
+  }
+
+  function setShortcutField(text) {
+    el.settingsForm.elements.shortcut.value = text;
+    el.shortcutInput.value = text ? shortcutLabel(text) : '';
+    el.shortcutInput.placeholder = text ? '点击后按下组合键' : '未设置 · 点击后按下组合键';
+  }
+
+  function bindShortcutRecorder() {
+    const input = el.shortcutInput;
+    const stop = () => {
+      input.classList.remove('recording');
+      setShortcutField(el.settingsForm.elements.shortcut.value);
+    };
+    input.addEventListener('focus', () => {
+      input.classList.add('recording');
+      input.value = '';
+      input.placeholder = '请按下组合键…';
+    });
+    input.addEventListener('blur', stop);
+    input.addEventListener('keydown', (e) => {
+      e.preventDefault();
+      e.stopPropagation(); // 不触发对话框的 Esc 关闭等快捷键
+      if (e.key === 'Escape') return input.blur();
+      if ((e.key === 'Backspace' || e.key === 'Delete') && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        el.settingsForm.elements.shortcut.value = '';
+        return input.blur();
+      }
+      const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Super'].filter(Boolean);
+      if (MOD_CODES.test(e.code)) {
+        // 只按了修改键：先显示出来，等主键。
+        input.value = shortcutLabel([...mods, ''].join('+')) || '';
+        return;
+      }
+      if (!mods.length && !/^F\d+$/.test(e.code)) {
+        input.value = '';
+        input.placeholder = '需要配合 ⌘ / Ctrl、⌥ / Alt 等修改键';
+        return;
+      }
+      el.settingsForm.elements.shortcut.value = [...mods, e.code].join('+');
+      input.blur();
+    });
+    el.shortcutClear.onclick = () => setShortcutField('');
+    el.shortcutDefault.onclick = () => setShortcutField(DEFAULT_SHORTCUT);
+    el.settingsForm.elements.launch_at_login.addEventListener('change', (e) => {
+      if (e.target.checked) el.settingsForm.elements.resident.checked = true;
+    });
+    el.settingsForm.elements.resident.addEventListener('change', (e) => {
+      if (!e.target.checked) el.settingsForm.elements.launch_at_login.checked = false;
+    });
   }
 
   function closeSettings() {
@@ -918,6 +1004,11 @@
     e.preventDefault();
     const form = el.settingsForm.elements;
     const next = {
+      general: {
+        resident: form.resident.checked,
+        shortcut: form.shortcut.value,
+        launch_at_login: form.launch_at_login.checked,
+      },
       search: {
         follow_symlinks: form.follow_symlinks.checked,
         same_file_system: form.same_file_system.checked,
@@ -1092,6 +1183,16 @@
       toast('正在重新建立索引，期间仍可使用现有索引搜索');
       pollIndexStatus();
     };
+    bindShortcutRecorder();
+    // 用快捷键或菜单栏图标呼出窗口时：聚焦并选中搜索框，直接输入就是新的搜索。
+    backend.listen('searcher://shown', () => {
+      if (!el.settings.hidden) return;
+      el.query.focus();
+      el.query.select();
+    });
+    backend.listen('searcher://open-settings', () => {
+      if (el.settings.hidden) openSettings();
+    });
     el.historyClear.onclick = () => {
       state.history = [];
       writeJson(HISTORY_KEY, state.history);
@@ -1182,7 +1283,10 @@
       if (!el.menu.hidden) hideMenu();
       else if (!el.warnPanel.hidden) el.warnPanel.hidden = true;
       else if (state.running) cancelSearch();
-      else {
+      else if (document.activeElement === el.query && state.settings?.general.resident) {
+        // 常驻时：焦点已经在搜索框里再按 Esc，隐藏窗口（像 Spotlight 一样）。
+        backend.invoke('hide_window').catch(() => {});
+      } else {
         el.query.focus();
         el.query.select();
       }

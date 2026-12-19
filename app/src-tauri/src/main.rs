@@ -9,6 +9,7 @@
 
 mod export;
 mod settings;
+mod shell;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -20,9 +21,10 @@ use searcher_core::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::settings::Settings;
@@ -320,14 +322,20 @@ fn get_settings(state: State<'_, SettingsState>) -> SettingsInfo {
 
 /// 检查并保存设置，返回规范化后的设置。之后开始的搜索立即使用新设置；
 /// 索引目录或影响索引内容的设置变了的话，相应的索引会重新建立。
+/// 常驻、快捷键、登录启动立即生效；其中有无法生效的（例如快捷键被占用）时不保存。
 #[tauri::command]
 fn save_settings(
+    app: AppHandle,
     state: State<'_, SettingsState>,
     index: State<'_, IndexManager>,
     settings: Settings,
 ) -> Result<Settings, String> {
     let settings = settings.normalized()?;
     settings.check_index_roots()?;
+    if let Err(e) = shell::apply(&app, &settings.general) {
+        let _ = shell::apply(&app, &state.get().general);
+        return Err(e);
+    }
     settings::save(&state.path, &settings)?;
     *state.current.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     index.configure(settings.index_configs());
@@ -402,6 +410,12 @@ async fn export_results(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// 隐藏窗口（常驻时在搜索框里按 Esc）。
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    shell::hide_main(&app);
+}
+
 #[tauri::command]
 fn open_privacy_settings(app: AppHandle) -> Result<(), String> {
     let url = platform::privacy_settings_url().ok_or("当前系统没有这个设置页面")?;
@@ -410,6 +424,18 @@ fn open_privacy_settings(app: AppHandle) -> Result<(), String> {
 
 fn main() {
     let app = tauri::Builder::default()
+        // 必须最先注册：已经在运行时，再次启动只是把已有的窗口叫出来。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| shell::show_main(app)))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        shell::toggle_main(app);
+                    }
+                })
+                .build(),
+        )
+        .plugin(tauri_plugin_autostart::Builder::new().args([shell::HIDDEN_ARG]).build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -417,13 +443,33 @@ fn main() {
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let path = dir.join(settings::FILE_NAME);
-            let (current, load_error) = settings::load(&path);
+            let (current, mut load_error) = settings::load(&path);
             // 索引快照放在缓存目录：删掉也没关系，只是下次要重新扫描。
             let index = IndexManager::new(app.path().app_cache_dir().ok().map(|d| d.join("index")));
             index.configure(current.index_configs());
             app.manage(index);
+            if let Err(e) = shell::apply(app.handle(), &current.general) {
+                load_error = Some(match load_error {
+                    Some(prev) => format!("{prev}；{e}"),
+                    None => e,
+                });
+            }
+            // 窗口默认不显示（见 tauri.conf.json）：登录时自动启动的只在后台常驻。
+            let hidden = current.general.resident && std::env::args().any(|a| a == shell::HIDDEN_ARG);
             app.manage(SettingsState { path, current: Mutex::new(current), load_error });
+            if !hidden {
+                shell::show_main(app.handle());
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 常驻时关闭窗口只是隐藏。
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<SettingsState>().get().general.resident
+            {
+                api.prevent_close();
+                shell::hide_main(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             start_search,
@@ -439,14 +485,19 @@ fn main() {
             export_results,
             index_status,
             rebuild_index,
+            hide_window,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Searcher 失败");
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        RunEvent::Exit => {
             // 停止监听并保存索引快照，下次启动可以直接使用。
             app.state::<IndexManager>().shutdown();
         }
+        // 窗口隐藏时点程序坞图标：重新显示窗口。
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { has_visible_windows: false, .. } => shell::show_main(app),
+        _ => {}
     });
 }
 

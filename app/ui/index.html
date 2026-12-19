@@ -132,6 +132,19 @@
         </div>
         <div class="modal-body">
           <fieldset>
+            <legend>常驻与快捷键</legend>
+            <label class="check"><input name="resident" type="checkbox"> <span>关闭窗口后在<span class="tray-place">菜单栏</span>常驻，索引保持最新</span></label>
+            <div class="row-field">
+              <span>呼出快捷键</span>
+              <input id="shortcut-input" class="shortcut-input" type="text" readonly placeholder="点击后按下组合键" aria-describedby="shortcut-hint">
+              <input name="shortcut" type="hidden">
+              <button id="shortcut-clear" class="link" type="button">不用快捷键</button>
+              <button id="shortcut-default" class="link" type="button">恢复默认</button>
+            </div>
+            <label class="check"><input name="launch_at_login" type="checkbox"> <span>登录时自动启动（在后台常驻，不弹出窗口）</span></label>
+            <span id="shortcut-hint" class="hint">在任何程序里按快捷键呼出 Searcher，再按一次隐藏；常驻时在搜索框里按 Esc 也会隐藏。</span>
+          </fieldset>
+          <fieldset>
             <legend>外观</legend>
             <label class="row-field">主题
               <select name="theme">

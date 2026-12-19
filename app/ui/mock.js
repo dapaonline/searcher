@@ -202,13 +202,16 @@
 
   const SETTINGS_KEY = 'searcher.mock.config';
   const defaultSettings = () => ({
+    general: { resident: true, shortcut: 'Alt+Space', launch_at_login: false },
     search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0 },
     index: { enabled: false, roots: [] },
     ui: { theme: 'system' },
   });
   const loadMockSettings = () => {
     try {
-      return { ...defaultSettings(), ...JSON.parse(localStorage.getItem(SETTINGS_KEY)) };
+      const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
+      const d = defaultSettings();
+      return { ...d, ...saved, general: { ...d.general, ...saved.general } };
     } catch {
       return defaultSettings();
     }
@@ -262,6 +265,10 @@
       s.excludes = s.excludes.map((e) => e.trim()).filter(Boolean);
       settings.index.roots = [...new Set(settings.index.roots.map((r) => r.trim()).filter(Boolean))];
       if (settings.index.enabled && settings.index.roots.length === 0) throw '启用索引时至少需要一个文件夹';
+      const g = settings.general;
+      g.shortcut = g.shortcut.trim();
+      if (g.shortcut && g.shortcut.split('+').length < 2 && !/^F\d+$/.test(g.shortcut)) throw `快捷键 ${g.shortcut} 至少要包含一个修改键（⌘ / Ctrl、⌥ / Alt、⇧、⌃）`;
+      if (g.launch_at_login && !g.resident) throw '“登录时自动启动”需要同时开启“关闭窗口后常驻”';
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
       configureIndex(settings);
       return settings;
@@ -275,6 +282,7 @@
         scanned: Math.min(entries.length, Math.floor(elapsed * 15)), updated: mockIndex.updated, unreadable: platform === 'macos' ? 3 : 0, error: null, watchError: null,
       }));
     },
+    hide_window: () => console.log('[mock] 隐藏窗口'),
     rebuild_index: () => {
       mockIndex.phase = 'verifying';
       mockIndex.started = Date.now();
@@ -287,6 +295,7 @@
 
   window.SearcherMock = {
     Channel,
+    listen: () => Promise.resolve(() => {}),
     invoke: (cmd, args) =>
       new Promise((resolve, reject) => {
         try {

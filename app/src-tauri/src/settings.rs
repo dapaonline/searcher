@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use searcher_core::exclude::Excluder;
 use searcher_core::{IndexConfig, SearchQuery, platform};
 use serde::{Deserialize, Serialize};
+use tauri_plugin_global_shortcut::Shortcut;
 
 pub const FILE_NAME: &str = "config.toml";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub general: GeneralSettings,
     pub search: SearchSettings,
     pub index: IndexSettings,
     pub ui: UiSettings,
@@ -44,6 +46,27 @@ pub struct IndexSettings {
     /// 要建立索引的文件夹，可以用 `~` 表示主目录。
     pub roots: Vec<String>,
 }
+
+/// 常驻与快捷键。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct GeneralSettings {
+    /// 关闭窗口后继续在菜单栏（Windows：通知区域）运行，索引保持最新。
+    pub resident: bool,
+    /// 呼出 / 隐藏窗口的全局快捷键，例如 `Alt+Space`、`Super+Shift+KeyF`；空字符串表示不用。
+    pub shortcut: String,
+    /// 登录系统时自动启动（在后台常驻，不弹出窗口）。
+    pub launch_at_login: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        GeneralSettings { resident: true, shortcut: DEFAULT_SHORTCUT.into(), launch_at_login: false }
+    }
+}
+
+/// 默认的全局快捷键：macOS 上是 ⌥Space，Windows 上是 Alt+Space（与 PowerToys Run 相同）。
+pub const DEFAULT_SHORTCUT: &str = "Alt+Space";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -101,6 +124,15 @@ impl Settings {
         if idx.enabled && idx.roots.is_empty() {
             return Err("启用索引时至少需要一个文件夹".into());
         }
+        let g = &mut self.general;
+        g.shortcut = g.shortcut.trim().to_string();
+        if !g.shortcut.is_empty() {
+            parse_shortcut(&g.shortcut)?;
+        }
+        if g.launch_at_login && !g.resident {
+            // 登录时启动意味着在后台常驻，否则启动后什么也看不到。
+            return Err("“登录时自动启动”需要同时开启“关闭窗口后常驻”".into());
+        }
         Ok(self)
     }
 
@@ -151,6 +183,18 @@ impl Settings {
         q.threads = s.threads;
         q.limit = Some(s.max_results);
     }
+}
+
+/// 解析快捷键文本。至少要有一个修改键（单个字母做全局快捷键会抢走所有程序里的这个键），
+/// 功能键 F1–F24 除外。
+pub fn parse_shortcut(text: &str) -> Result<Shortcut, String> {
+    let shortcut: Shortcut = text.parse().map_err(|_| format!("无法识别的快捷键：{text}"))?;
+    let is_function_key =
+        format!("{:?}", shortcut.key).strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+    if shortcut.mods.is_empty() && !is_function_key {
+        return Err(format!("快捷键 {text} 至少要包含一个修改键（⌘ / Ctrl、⌥ / Alt、⇧、⌃）"));
+    }
+    Ok(shortcut)
 }
 
 /// 读取设置。文件不存在时返回默认值；文件有误时返回默认值和错误信息（不覆盖原文件）。
@@ -236,6 +280,29 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.normalized().unwrap_err().contains("至少"));
+    }
+
+    #[test]
+    fn general_settings_default_and_validate() {
+        let s = Settings::default();
+        assert!(s.general.resident);
+        assert_eq!(s.general.shortcut, DEFAULT_SHORTCUT);
+        assert!(!s.general.launch_at_login);
+
+        for ok in ["Alt+Space", " Super+Shift+KeyF ", "Ctrl+Alt+Digit1", "F12", ""] {
+            let mut s = Settings::default();
+            s.general.shortcut = ok.into();
+            assert_eq!(s.normalized().unwrap().general.shortcut, ok.trim(), "{ok}");
+        }
+        for bad in ["KeyA", "Space", "Alt+Nope", "Alt+"] {
+            let mut s = Settings::default();
+            s.general.shortcut = bad.into();
+            assert!(s.normalized().is_err(), "{bad}");
+        }
+        let mut s = Settings::default();
+        s.general.resident = false;
+        s.general.launch_at_login = true;
+        assert!(s.normalized().unwrap_err().contains("常驻"));
     }
 
     #[test]
