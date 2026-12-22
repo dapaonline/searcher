@@ -7,7 +7,7 @@
 //! 2. 开始监听文件变化（macOS 的 FSEvents、Windows 的 ReadDirectoryChangesW，经 `notify`）；
 //! 3. 完整扫描一遍，替换掉快照里可能过时的数据，并保存新快照；
 //! 4. 之后把文件变化事件攒一小会儿（去抖）再批量更新；监听报告丢了事件时重新完整扫描；
-//!    有变化时每隔几分钟、以及退出时保存快照。
+//!    有变化时每隔一小时、以及退出时保存快照。
 //!
 //! 搜索时（见 [`crate::service::search_with_index`]），被就绪索引覆盖、且排除规则等设置
 //! 与索引一致的搜索目录走索引，其余的照常实时遍历。
@@ -41,8 +41,9 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(2);
 /// 一批里变化的路径超过这个数，直接重新完整扫描更快。
 const MAX_PENDING: usize = 50_000;
-/// 有变化时，多久保存一次快照。
-const SAVE_INTERVAL: Duration = Duration::from_secs(300);
+/// 有变化时，多久保存一次快照。每次都要重写整个文件（几十万条目约十几 MB），而启动时
+/// 无论如何都会重新扫描核对，所以不必频繁：常驻时一直有零星变化，间隔太短只会白白写盘。
+const SAVE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// 一个索引目录的设置。排除规则、符号链接等设置与搜索时不一致的话，搜索不会使用这个索引。
 #[derive(Debug, Clone, PartialEq, Eq)]

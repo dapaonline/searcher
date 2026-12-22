@@ -5,6 +5,7 @@
   const ROW_H = 28;
   const OVERSCAN = 8;
   const DEBOUNCE_MS = 150;
+  const REFRESH_MAX_MS = 3000;
   const SORT_THROTTLE_MS = 300;
   const MAX_WARNINGS_KEPT = 500;
   const MAX_HISTORY = 30;
@@ -95,6 +96,7 @@
     indexPoll: 0,
     // 当前搜索
     searchId: 0,
+    refresh: null, // 正在后台刷新时：暂存新结果，见 refreshResults
     text: '',
     running: false,
     results: [],
@@ -186,6 +188,7 @@
   }
 
   function resetResults() {
+    state.refresh = null;
     state.results = [];
     state.view = [];
     state.selected = -1;
@@ -221,29 +224,51 @@
 
     state.running = true;
     state.highlight = highlightTerms(text);
-    const channel = new backend.Channel();
-    channel.onmessage = (ev) => onEvent(id, ev);
     renderAll();
     try {
-      await backend.invoke('start_search', {
-        request: {
-          text,
-          roots: state.roots,
-          kind: state.kind,
-          caseSensitive: state.caseSensitive,
-          regex: state.regex,
-          includeHidden: state.hidden,
-          ...filterRequest(),
-        },
-        searchId: id,
-        onEvent: channel,
-      });
+      await startSearch(id, text);
     } catch (err) {
       if (id !== state.searchId) return;
       state.running = false;
       state.error = String(err);
       renderAll();
     }
+  }
+
+  /**
+   * 重新搜索同样的内容，完成后一次性替换列表：隐藏窗口期间文件可能变了，再次呼出时不应
+   * 看到过时的结果。刷新期间旧结果照常显示和操作，选中项和滚动位置不变；开始新的搜索时作废。
+   */
+  async function refreshResults() {
+    if (state.running || state.refresh || state.error || !state.done || state.done.cancelled) return;
+    if (!state.text.trim() || el.query.value !== state.text) return;
+    // 上次搜索很慢（没有索引的大范围）：不要每次呼出都自动扫一遍磁盘。
+    if (state.done.elapsedMs > REFRESH_MAX_MS) return;
+    const id = ++state.searchId;
+    state.refresh = { results: [], warnings: [], warnCount: 0, permissionWarn: false };
+    try {
+      await startSearch(id, state.text);
+    } catch {
+      if (id === state.searchId) state.refresh = null; // 保留旧结果
+    }
+  }
+
+  function startSearch(id, text) {
+    const channel = new backend.Channel();
+    channel.onmessage = (ev) => onEvent(id, ev);
+    return backend.invoke('start_search', {
+      request: {
+        text,
+        roots: state.roots,
+        kind: state.kind,
+        caseSensitive: state.caseSensitive,
+        regex: state.regex,
+        includeHidden: state.hidden,
+        ...filterRequest(),
+      },
+      searchId: id,
+      onEvent: channel,
+    });
   }
 
   function cancelSearch() {
@@ -253,25 +278,36 @@
 
   function onEvent(id, ev) {
     if (id !== state.searchId || ev.searchId !== id) return; // 过期搜索的事件
+    const target = state.refresh || state;
     switch (ev.type) {
       case 'hits':
-        for (const h of ev.hits) state.results.push(h);
+        for (const h of ev.hits) target.results.push(h);
+        if (state.refresh) return;
         scheduleRender();
         break;
       case 'progress':
+        if (state.refresh) return;
         state.progress = ev;
         scheduleRender();
         break;
       case 'warning':
-        state.warnCount++;
-        if (ev.permission) state.permissionWarn = true;
-        if (state.warnings.length < MAX_WARNINGS_KEPT) state.warnings.push(ev);
+        target.warnCount++;
+        if (ev.permission) target.permissionWarn = true;
+        if (target.warnings.length < MAX_WARNINGS_KEPT) target.warnings.push(ev);
+        if (state.refresh) return;
         scheduleRender();
         break;
       case 'done':
+        if (state.refresh) {
+          const fresh = state.refresh;
+          state.refresh = null;
+          if (ev.cancelled) return; // 没刷新完，保留旧结果
+          Object.assign(state, fresh);
+        } else if (!ev.cancelled) {
+          scheduleHistory(state.text);
+        }
         state.running = false;
         state.done = ev;
-        if (!ev.cancelled) scheduleHistory(state.text);
         state.lastSortAt = 0; // 结束时强制按当前排序重排
         scheduleRender();
         break;
@@ -1188,9 +1224,11 @@
     bindShortcutRecorder();
     // 用快捷键或菜单栏图标呼出窗口时：聚焦并选中搜索框，直接输入就是新的搜索。
     backend.listen('searcher://shown', () => {
-      if (!el.settings.hidden) return;
-      el.query.focus();
-      el.query.select();
+      if (el.settings.hidden) {
+        el.query.focus();
+        el.query.select();
+      }
+      refreshResults();
     });
     backend.listen('searcher://open-settings', () => {
       if (el.settings.hidden) openSettings();

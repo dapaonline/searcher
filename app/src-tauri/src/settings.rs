@@ -41,12 +41,19 @@ pub struct SearchSettings {
 }
 
 /// 索引：为常用文件夹建立索引并监听变化，搜索这些文件夹时不再遍历磁盘。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// 默认为主目录（也是默认的搜索范围）开启。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct IndexSettings {
     pub enabled: bool,
     /// 要建立索引的文件夹，可以用 `~` 表示主目录。
     pub roots: Vec<String>,
+}
+
+impl Default for IndexSettings {
+    fn default() -> Self {
+        IndexSettings { enabled: true, roots: vec!["~".into()] }
+    }
 }
 
 /// 常驻与快捷键。
@@ -287,6 +294,24 @@ mod tests {
     }
 
     #[test]
+    fn index_defaults_to_home_and_keeps_explicit_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        // 没有配置文件，或旧的配置文件里没有 [index]：为主目录建立索引。
+        std::fs::write(&path, "[ui]\ntheme = \"dark\"\n").unwrap();
+        for s in [Settings::default().normalized().unwrap(), load(&path).0] {
+            let configs = s.index_configs();
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs[0].root, platform::expand_tilde("~"));
+        }
+        // 明确关掉的保持关闭。
+        std::fs::write(&path, "[index]\nenabled = false\nroots = []\n").unwrap();
+        let (s, err) = load(&path);
+        assert_eq!(err, None);
+        assert!(!s.index.enabled && s.index_configs().is_empty());
+    }
+
+    #[test]
     fn general_settings_default_and_validate() {
         let s = Settings::default();
         assert!(s.general.resident);
@@ -318,6 +343,7 @@ mod tests {
 
         let mut s = Settings::default();
         s.index.roots = vec![inner.clone(), format!(" {outer} "), outer.clone()];
+        s.index.enabled = false;
         assert!(s.index_configs().is_empty(), "未启用");
         s.index.enabled = true;
         s.search.excludes = vec!["target".into()];

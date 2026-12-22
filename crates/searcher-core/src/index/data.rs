@@ -245,11 +245,16 @@ impl IndexData {
 
     /// 按路径查找条目。路径必须位于索引根目录之下（或就是根目录）。
     pub fn lookup(&self, path: &Path) -> Option<u32> {
+        self.lookup_with(path, |dir, name| self.child(dir, name))
+    }
+
+    /// 同 [`IndexData::lookup`]，但由调用方决定怎样在目录里按名称找子条目。
+    pub fn lookup_with(&self, path: &Path, mut child: impl FnMut(u32, &str) -> Option<u32>) -> Option<u32> {
         let rel = path.strip_prefix(&self.root).ok()?;
         let mut cur = 0;
         for comp in rel.components() {
             match comp {
-                Component::Normal(name) => cur = self.child(cur, &name.to_string_lossy())?,
+                Component::Normal(name) => cur = child(cur, &name.to_string_lossy())?,
                 Component::CurDir => {}
                 _ => return None,
             }

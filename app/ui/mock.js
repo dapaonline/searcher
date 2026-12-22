@@ -204,7 +204,7 @@
   const defaultSettings = () => ({
     general: { resident: true, shortcut: 'Alt+Space', launch_at_login: false },
     search: { follow_symlinks: false, same_file_system: false, use_default_excludes: true, excludes: [], max_results: 100000, threads: 0, pinyin: true },
-    index: { enabled: false, roots: [] },
+    index: { enabled: true, roots: ['~'] },
     ui: { theme: 'system' },
   });
   const loadMockSettings = () => {
@@ -293,9 +293,16 @@
     },
   };
 
+  const listeners = [];
   window.SearcherMock = {
     Channel,
-    listen: () => Promise.resolve(() => {}),
+    listen: (name, handler) => {
+      listeners.push({ name, handler });
+      return Promise.resolve(() => {});
+    },
+    // 预览时在控制台里模拟后端事件和文件变化，例如 SearcherMock.emit('searcher://shown')。
+    emit: (name, payload) => listeners.filter((l) => l.name === name).forEach((l) => l.handler({ payload })),
+    entries,
     invoke: (cmd, args) =>
       new Promise((resolve, reject) => {
         try {

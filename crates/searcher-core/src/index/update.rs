@@ -9,7 +9,13 @@
 //!   整个加入（是目录就扫描整棵子树）。这样"移进来一个目录"也只需要一个事件。
 //!
 //! 磁盘读取不持有锁，只在修改内存结构时短暂持有写锁，搜索几乎不受影响。
+//!
+//! 一批事件常常集中在同一个目录（解压、导入照片）。逐个处理时如果每个路径都重新读一遍
+//! 目录、逐个比较同级名称，耗时随文件数的平方增长；[`Batch`] 让每个目录在一批里只读一次、
+//! 只建一次名称表。
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as MapEntry;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -18,12 +24,96 @@ use super::IndexConfig;
 use super::build::{graft, scan};
 use super::data::{Attrs, IndexData};
 use crate::exclude::Excluder;
+use crate::platform;
 use crate::query::EntryKind;
 
 enum Change {
     Remove(u32),
     Update(u32, Attrs),
     Add { parent: u32, path: PathBuf, name: String, attrs: Attrs, sub: Option<Box<IndexData>> },
+}
+
+/// 子条目不到这么多的目录直接逐个比较，不建名称表。
+const NAME_MAP_MIN: usize = 64;
+
+/// 处理一批路径期间的缓存，批次结束就丢弃。
+#[derive(Default)]
+struct Batch {
+    /// 索引里的大目录 → 归一化名称 → 子条目下标。修改索引时同步更新。
+    children: HashMap<u32, HashMap<String, Vec<u32>>>,
+    /// 磁盘上的目录 → 归一化名称 → 实际名称。批次开始后才读，因此包含这批事件里的
+    /// 所有新条目；读完之后又发生的变化会有新的事件，由下一批处理。
+    disk: HashMap<PathBuf, HashMap<String, Vec<String>>>,
+}
+
+impl Batch {
+    fn lookup(&mut self, data: &IndexData, path: &Path) -> Option<u32> {
+        data.lookup_with(path, |dir, name| match self.name_map(data, dir) {
+            Some(map) => {
+                map.get(&fold(name))?.iter().copied().find(|&c| platform::same_name(data.name(c), name))
+            }
+            None => data.child(dir, name),
+        })
+    }
+
+    /// 目录里与 `name` 指同一个条目的子条目（见 [`fold`]）。
+    fn conflicts(&mut self, data: &IndexData, dir: u32, name: &str) -> Vec<u32> {
+        let key = fold(name);
+        match self.name_map(data, dir) {
+            Some(map) => map.get(&key).cloned().unwrap_or_default(),
+            None => data.children(dir).iter().copied().filter(|&c| fold(data.name(c)) == key).collect(),
+        }
+    }
+
+    fn name_map(&mut self, data: &IndexData, dir: u32) -> Option<&HashMap<String, Vec<u32>>> {
+        match self.children.entry(dir) {
+            MapEntry::Occupied(e) => Some(e.into_mut()),
+            MapEntry::Vacant(e) => {
+                let kids = data.children(dir);
+                if kids.len() < NAME_MAP_MIN {
+                    return None;
+                }
+                let mut map: HashMap<String, Vec<u32>> = HashMap::with_capacity(kids.len());
+                for &c in kids {
+                    map.entry(fold(data.name(c))).or_default().push(c);
+                }
+                Some(e.insert(map))
+            }
+        }
+    }
+
+    fn remove(&mut self, data: &mut IndexData, i: u32) {
+        if let Some(map) = self.children.get_mut(&data.entry(i).parent)
+            && let Some(same) = map.get_mut(&fold(data.name(i)))
+        {
+            same.retain(|&c| c != i);
+        }
+        data.remove(i);
+    }
+
+    fn added(&mut self, parent: u32, name: &str, i: u32) {
+        if let Some(map) = self.children.get_mut(&parent) {
+            map.entry(fold(name)).or_default().push(i);
+        }
+    }
+
+    /// 路径最后一级在磁盘上的实际名称（不区分大小写的文件系统上可能与 `path` 的写法不同）。
+    fn disk_name(&mut self, path: &Path) -> String {
+        let name = file_name(path);
+        let Some(dir) = path.parent().filter(|_| CASE_INSENSITIVE_FS) else { return name };
+        if !self.disk.contains_key(dir) {
+            let mut names: HashMap<String, Vec<String>> = HashMap::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let n = entry.file_name().to_string_lossy().into_owned();
+                names.entry(fold(&n)).or_default().push(n);
+            }
+            self.disk.insert(dir.to_path_buf(), names);
+        }
+        match self.disk[dir].get(&fold(&name)) {
+            Some(same) if !same.contains(&name) => same[0].clone(),
+            _ => name,
+        }
+    }
 }
 
 /// 处理一批路径，返回索引是否有变化。`stop` 置位时尽快返回。
@@ -35,20 +125,22 @@ pub(crate) fn apply(
     stop: &AtomicBool,
 ) -> bool {
     let mut changed = false;
+    let mut batch = Batch::default();
     for path in paths {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let Some(change) = plan_for(lock, config, excluder, path, stop) else { continue };
+        let Some(change) = plan_for(lock, &mut batch, config, excluder, path, stop) else { continue };
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         let Some(data) = guard.as_mut() else { return changed };
-        changed |= execute(data, change);
+        changed |= execute(data, &mut batch, change);
     }
     changed
 }
 
 fn plan_for(
     lock: &RwLock<Option<IndexData>>,
+    batch: &mut Batch,
     config: &IndexConfig,
     excluder: &Excluder,
     path: &Path,
@@ -61,24 +153,33 @@ fn plan_for(
     let (existing, anchor) = {
         let guard = lock.read().unwrap_or_else(|e| e.into_inner());
         let data = guard.as_ref()?;
-        match data.lookup(path) {
-            Some(i) => (Some((i, data.entry(i).kind(), data.entry(i).parent)), None),
+        match batch.lookup(data, path) {
+            Some(i) => {
+                (Some((i, data.entry(i).kind(), data.entry(i).parent, data.name(i).to_string())), None)
+            }
             None => {
-                let anchor = path
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|a| a.starts_with(&config.root))
-                    .find_map(|a| data.lookup(a).map(|i| (i, a.to_path_buf(), data.entry(i).kind())))?;
+                let anchor =
+                    path.ancestors().skip(1).take_while(|a| a.starts_with(&config.root)).find_map(|a| {
+                        batch.lookup(data, a).map(|i| (i, a.to_path_buf(), data.entry(i).kind()))
+                    })?;
                 (None, Some(anchor))
             }
         }
     };
 
-    if let Some((i, old_kind, parent)) = existing {
+    if let Some((i, old_kind, parent, indexed_name)) = existing {
         let Some((kind, attrs)) = stat(path, config) else { return Some(Change::Remove(i)) };
         let name = file_name(path);
         if excluder.is_excluded(&name, path, kind == EntryKind::Dir) {
             return Some(Change::Remove(i));
+        }
+        // 只改了大小写的改名：Windows 上按新写法也能查到旧条目，要换成磁盘上现在的名称。
+        if indexed_name != name {
+            let current = batch.disk_name(path);
+            if current != indexed_name {
+                let path = path.with_file_name(&current);
+                return add_plan(parent, path, current, kind, attrs, config, excluder, stop);
+            }
         }
         if kind == old_kind {
             return Some(Change::Update(i, attrs));
@@ -96,7 +197,7 @@ fn plan_for(
     let target = anchor_path.join(first);
     let (kind, attrs) = stat(&target, config)?;
     // 只改了大小写的改名：事件里的写法不一定是磁盘上现在的名称。
-    let name = disk_name(&target);
+    let name = batch.disk_name(&target);
     let target = anchor_path.join(&name);
     if excluder.is_excluded(&name, &target, kind == EntryKind::Dir) {
         return None;
@@ -123,11 +224,11 @@ fn add_plan(
     Some(Change::Add { parent, path, name, attrs, sub })
 }
 
-fn execute(data: &mut IndexData, change: Change) -> bool {
+fn execute(data: &mut IndexData, batch: &mut Batch, change: Change) -> bool {
     match change {
         Change::Remove(i) => {
             let was = data.entry(i).is_deleted();
-            data.remove(i);
+            batch.remove(data, i);
             !was
         }
         Change::Update(i, attrs) => {
@@ -143,21 +244,20 @@ fn execute(data: &mut IndexData, change: Change) -> bool {
                 return false;
             }
             // 同名（不区分大小写的文件系统上包括只差大小写的）旧条目不可能还在磁盘上。
-            let olds: Vec<u32> = data
-                .children(parent)
-                .iter()
-                .copied()
-                .filter(|&c| names_conflict(data.name(c), &name))
-                .collect();
-            for old in olds {
-                data.remove(old);
-            }
+            let olds = batch.conflicts(data, parent, &name);
             // 扫描期间可能记下了无法读取的目录；同一目录可能被重复扫描，先去掉旧的记录。
-            data.unreadable.retain(|w| !w.path.as_deref().is_some_and(|p| p.starts_with(&path)));
-            match sub {
+            // 全新的普通文件不会有这种记录，不必逐条比较。
+            if sub.is_some() || !olds.is_empty() {
+                data.unreadable.retain(|w| !w.path.as_deref().is_some_and(|p| p.starts_with(&path)));
+            }
+            for old in olds {
+                batch.remove(data, old);
+            }
+            let added = match sub {
                 Some(sub) => graft(data, parent, &name, attrs, &sub),
                 None => data.push(parent, &name, attrs),
             };
+            batch.added(parent, &name, added);
             true
         }
     }
@@ -178,28 +278,9 @@ fn stat(path: &Path, config: &IndexConfig) -> Option<(EntryKind, Attrs)> {
 /// macOS 和 Windows 的默认文件系统不区分大小写：同一目录下只差大小写的两个名称指同一个条目。
 const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
 
-fn names_conflict(a: &str, b: &str) -> bool {
-    a == b || (CASE_INSENSITIVE_FS && a.to_lowercase() == b.to_lowercase())
-}
-
-/// 路径最后一级在磁盘上的实际名称（不区分大小写的文件系统上可能与 `path` 的写法不同）。
-fn disk_name(path: &Path) -> String {
-    let name = file_name(path);
-    if !CASE_INSENSITIVE_FS {
-        return name;
-    }
-    let Some(Ok(entries)) = path.parent().map(std::fs::read_dir) else { return name };
-    let mut similar = None;
-    for entry in entries.flatten() {
-        let n = entry.file_name().to_string_lossy().into_owned();
-        if n == name {
-            return n;
-        }
-        if similar.is_none() && names_conflict(&n, &name) {
-            similar = Some(n);
-        }
-    }
-    similar.unwrap_or(name)
+/// 归一化名称：同一目录下归一化后相同的两个名称指同一个条目。
+fn fold(name: &str) -> String {
+    if CASE_INSENSITIVE_FS { name.to_lowercase() } else { name.to_string() }
 }
 
 fn file_name(path: &Path) -> String {

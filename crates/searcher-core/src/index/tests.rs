@@ -267,6 +267,63 @@ fn case_only_rename_does_not_leave_duplicates() {
     }
 }
 
+/// 子条目很多的目录在一批更新里改用名称表查找，结果要与逐个比较时一样。
+#[test]
+fn large_directory_batches_match_live_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // 从少于名称表的下限开始，让目录在一批里跨过它。
+    for i in 0..40 {
+        write(&root.join(format!("big/old-{i}.txt")), 1);
+    }
+    let cfg = config(root);
+    let excluder = cfg.excluder().unwrap();
+    let stop = AtomicBool::new(false);
+    let lock = RwLock::new(build::scan(&cfg.root, &cfg, &excluder, &stop, &AtomicU64::new(0)));
+    let check = |paths: &[PathBuf], step: &str| {
+        assert!(update::apply(&lock, &cfg, &excluder, paths, &stop), "{step}");
+        let fresh = build::scan(&cfg.root, &cfg, &excluder, &stop, &AtomicU64::new(0)).unwrap();
+        assert_eq!(paths_of(lock.read().unwrap().as_ref().unwrap()), paths_of(&fresh), "{step}");
+        // 同样的事件再处理一遍，内容不变。
+        update::apply(&lock, &cfg, &excluder, paths, &stop);
+        assert_eq!(paths_of(lock.read().unwrap().as_ref().unwrap()), paths_of(&fresh), "{step}：重复");
+    };
+
+    let mut paths: Vec<PathBuf> = (0..300).map(|i| root.join(format!("big/新文件-{i}.TXT"))).collect();
+    paths.iter().for_each(|p| write(p, 1));
+    write(&root.join("big/sub/inner.txt"), 1);
+    paths.push(root.join("big/sub/inner.txt"));
+    paths.push(root.join("big/sub"));
+    check(&paths, "新建");
+
+    // 同一批里：只改大小写的改名、删除、文件换成目录、删除后重建。
+    let big = |n: &str| root.join("big").join(n);
+    fs::rename(big("old-1.txt"), big("OLD-1.txt")).unwrap();
+    fs::rename(big("sub"), big("Sub")).unwrap();
+    fs::remove_file(big("old-2.txt")).unwrap();
+    fs::remove_file(big("old-3.txt")).unwrap();
+    write(&big("old-3.txt/inside.txt"), 1);
+    fs::remove_file(big("新文件-7.TXT")).unwrap();
+    write(&big("新文件-7.TXT"), 9);
+    let names = [
+        "old-1.txt",
+        "OLD-1.txt",
+        "Sub/inner.txt",
+        "sub",
+        "Sub",
+        "old-2.txt",
+        "old-3.txt/inside.txt",
+        "old-3.txt",
+        "新文件-7.TXT",
+    ];
+    check(&names.map(big), "混合变化");
+
+    fs::remove_dir_all(root.join("big")).unwrap();
+    let mut gone = paths;
+    gone.insert(0, root.join("big"));
+    check(&gone, "全部删除");
+}
+
 fn paths_of(data: &IndexData) -> Vec<String> {
     let mut v: Vec<String> = (1..data.capacity() as u32)
         .filter(|&i| !data.entry(i).is_deleted())
