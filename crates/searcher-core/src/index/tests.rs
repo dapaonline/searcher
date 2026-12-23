@@ -133,7 +133,8 @@ fn index_matches_live_search() {
     let m = manager_for(dir.path(), None);
     let st = &m.status()[0];
     assert_eq!(st.phase, IndexPhase::Ready);
-    assert_eq!(st.entries, 23, "{st:?}");
+    // 符号链接 docs-link 只在 Unix 上创建。
+    assert_eq!(st.entries, if cfg!(unix) { 23 } else { 22 }, "{st:?}");
     for q in queries(dir.path()) {
         assert_same(&m, &q);
     }
